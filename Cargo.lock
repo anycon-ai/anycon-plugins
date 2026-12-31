@@ -57,7 +57,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 [[package]]
 name = "anycon-adapters"
 version = "0.6.7"
-source = "git+https://github.com/anycon-ai/anycon?rev=023bad82e9a094e0346a5f8c4f35c7e6802882f1#023bad82e9a094e0346a5f8c4f35c7e6802882f1"
+source = "git+https://github.com/anycon-ai/anycon?rev=0078d465b8649a731e5304decfc382d4a27a5daf#0078d465b8649a731e5304decfc382d4a27a5daf"
 dependencies = [
  "anycon-agent-api",
  "anycon-protocol",
@@ -86,7 +86,7 @@ dependencies = [
 [[package]]
 name = "anycon-agent-api"
 version = "0.6.7"
-source = "git+https://github.com/anycon-ai/anycon?rev=023bad82e9a094e0346a5f8c4f35c7e6802882f1#023bad82e9a094e0346a5f8c4f35c7e6802882f1"
+source = "git+https://github.com/anycon-ai/anycon?rev=0078d465b8649a731e5304decfc382d4a27a5daf#0078d465b8649a731e5304decfc382d4a27a5daf"
 dependencies = [
  "anycon-protocol",
  "anyhow",
@@ -100,7 +100,7 @@ dependencies = [
 [[package]]
 name = "anycon-crypto"
 version = "0.6.7"
-source = "git+https://github.com/anycon-ai/anycon?rev=023bad82e9a094e0346a5f8c4f35c7e6802882f1#023bad82e9a094e0346a5f8c4f35c7e6802882f1"
+source = "git+https://github.com/anycon-ai/anycon?rev=0078d465b8649a731e5304decfc382d4a27a5daf#0078d465b8649a731e5304decfc382d4a27a5daf"
 dependencies = [
  "argon2",
  "blake2 0.11.0",
@@ -117,7 +117,7 @@ dependencies = [
 [[package]]
 name = "anycon-daemon"
 version = "0.6.7"
-source = "git+https://github.com/anycon-ai/anycon?rev=023bad82e9a094e0346a5f8c4f35c7e6802882f1#023bad82e9a094e0346a5f8c4f35c7e6802882f1"
+source = "git+https://github.com/anycon-ai/anycon?rev=0078d465b8649a731e5304decfc382d4a27a5daf#0078d465b8649a731e5304decfc382d4a27a5daf"
 dependencies = [
  "anycon-adapters",
  "anycon-agent-api",
@@ -220,7 +220,7 @@ dependencies = [
 [[package]]
 name = "anycon-protocol"
 version = "0.6.7"
-source = "git+https://github.com/anycon-ai/anycon?rev=023bad82e9a094e0346a5f8c4f35c7e6802882f1#023bad82e9a094e0346a5f8c4f35c7e6802882f1"
+source = "git+https://github.com/anycon-ai/anycon?rev=0078d465b8649a731e5304decfc382d4a27a5daf#0078d465b8649a731e5304decfc382d4a27a5daf"
 dependencies = [
  "rmp-serde",
  "schemars",
@@ -233,7 +233,7 @@ dependencies = [
 [[package]]
 name = "anycon-webhook-verify"
 version = "0.6.7"
-source = "git+https://github.com/anycon-ai/anycon?rev=023bad82e9a094e0346a5f8c4f35c7e6802882f1#023bad82e9a094e0346a5f8c4f35c7e6802882f1"
+source = "git+https://github.com/anycon-ai/anycon?rev=0078d465b8649a731e5304decfc382d4a27a5daf#0078d465b8649a731e5304decfc382d4a27a5daf"
 dependencies = [
  "aes",
  "base64 0.22.1",

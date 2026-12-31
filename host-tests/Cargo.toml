@@ -16,13 +16,13 @@ test = false
 
 [dependencies]
 anycon-plugins = { path = ".." }
-anycon-protocol = { git = "https://github.com/anycon-ai/anycon", rev = "023bad82e9a094e0346a5f8c4f35c7e6802882f1" }
+anycon-protocol = { git = "https://github.com/anycon-ai/anycon", rev = "0078d465b8649a731e5304decfc382d4a27a5daf" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
-anycon-daemon = { git = "https://github.com/anycon-ai/anycon", rev = "023bad82e9a094e0346a5f8c4f35c7e6802882f1", features = ["testing"] }
+anycon-daemon = { git = "https://github.com/anycon-ai/anycon", rev = "0078d465b8649a731e5304decfc382d4a27a5daf", features = ["testing"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
 hex = "0.4"
 ring = "0.17.14"

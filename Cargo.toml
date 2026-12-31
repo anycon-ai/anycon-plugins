@@ -17,8 +17,8 @@ name = "anycon-plugins"
 path = "src/main.rs"
 
 [dependencies]
-anycon-protocol = { git = "https://github.com/anycon-ai/anycon", rev = "023bad82e9a094e0346a5f8c4f35c7e6802882f1" }
-anycon-webhook-verify = { git = "https://github.com/anycon-ai/anycon", rev = "023bad82e9a094e0346a5f8c4f35c7e6802882f1" }
+anycon-protocol = { git = "https://github.com/anycon-ai/anycon", rev = "0078d465b8649a731e5304decfc382d4a27a5daf" }
+anycon-webhook-verify = { git = "https://github.com/anycon-ai/anycon", rev = "0078d465b8649a731e5304decfc382d4a27a5daf" }
 base64 = "0.22"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
