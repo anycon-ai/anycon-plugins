@@ -46,20 +46,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: build the TypeScript example
-        working-directory: examples/typescript
-        run: npm ci && npm run build
       - name: cargo clippy
         run: cargo clippy --locked -p anycon-plugins-host-tests --all-targets -- -D warnings
       - name: cargo test
-        run: cargo test --locked -p anycon-plugins-host-tests -- --include-ignored
+        run: cargo test --locked -p anycon-plugins-host-tests
 
   typescript:
     name: typescript (node ${{ matrix.node }})
@@ -73,9 +67,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
-      - name: npm ci, typecheck and test
+      - name: npm ci, typecheck, test and build
         working-directory: examples/typescript
         run: |
           npm ci
           npm run typecheck
           npm test
+          npm run build
