@@ -46,7 +46,9 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("Usage: anycon-plugins package <github|feishu-custom|feishu-app|telegram> <new-directory>");
+            eprintln!(
+                "Usage: anycon-plugins package <github|gitlab|feishu-custom|feishu-app|telegram> <new-directory>"
+            );
             eprintln!("       anycon-plugins telegram-webhook --help");
             ExitCode::from(2)
         }
@@ -170,11 +172,48 @@ async fn process(
             Ok(input) => RpcMessage::result(id, connection.as_ref().unwrap().webhook(input)),
             Err(_) => invalid(),
         },
+        "receive.poll" if connection.as_ref().is_some_and(Connection::polls) => match serde_json::from_value(params) {
+            Ok(input) => match connection.as_mut().unwrap().poll(input).await {
+                Ok(result) => RpcMessage::result(id, result),
+                Err(error) => RpcMessage::error(id, RpcError::new(ErrorCode::Internal, error.to_string())),
+            },
+            Err(_) => invalid(),
+        },
         "delivery.send" if connection.is_some() => match serde_json::from_value(params) {
             Ok(input) => RpcMessage::result(id, connection.as_ref().unwrap().send(input).await),
             Err(_) => invalid(),
         },
         "plugin.ping" | "plugin.shutdown" if *initialized => RpcMessage::result(id, json!({})),
         _ => forbidden(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn call(
+        platform: Platform,
+        connection: &mut Option<Connection>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> String {
+        let request = serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+        String::from_utf8(process(platform, &mut true, connection, request).await.encode()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn receive_poll_is_available_only_to_a_polling_connection() {
+        let poll = || json!({"cursor":null});
+        let mut connection = None;
+        let open = json!({
+            "connection_id":"synthetic",
+            "capabilities":["reply.text"],
+            "config":{"base_url":"https://gitlab.example.com","project_id":"12"},
+            "secrets":{"access_token":"glpat-synthetic"},
+        });
+        assert!(call(Platform::GitLab, &mut connection, "receive.poll", poll()).await.contains("not available"));
+        assert!(call(Platform::GitLab, &mut connection, "connection.open", open).await.contains("account_id"));
+        assert!(call(Platform::GitLab, &mut connection, "receive.poll", poll()).await.contains("not available"));
     }
 }

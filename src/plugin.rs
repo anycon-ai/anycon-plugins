@@ -2,16 +2,18 @@
 
 mod feishu;
 mod github;
+mod gitlab;
 mod telegram;
 #[cfg(test)]
 mod tests;
 
+pub use gitlab::PollFailed;
 pub use telegram::{configure_webhook as configure_telegram_webhook, TelegramSetupError};
 
 use anycon_protocol::integration::{
     IntegrationCapability as Capability, IntegrationEvent, IntegrationEventKind as Kind, IntegrationFields,
-    IntegrationPluginOpen, IntegrationPluginSend, IntegrationPluginSendResult as Outcome, IntegrationWebhookRequest,
-    IntegrationWebhookResult,
+    IntegrationPluginOpen, IntegrationPluginPoll, IntegrationPluginPollResult, IntegrationPluginSend,
+    IntegrationPluginSendResult as Outcome, IntegrationWebhookRequest, IntegrationWebhookResult,
 };
 use anycon_webhook_verify::{secret, verify, Verified, BODY_LIMIT};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -23,6 +25,7 @@ use crate::api::Api;
 #[derive(Clone, Copy)]
 pub enum Platform {
     GitHub,
+    GitLab,
     FeishuCustom,
     FeishuApp,
     Telegram,
@@ -32,6 +35,7 @@ impl Platform {
     pub fn parse(id: &str) -> Option<Self> {
         match id {
             "github" => Some(Self::GitHub),
+            "gitlab" => Some(Self::GitLab),
             "feishu-custom" => Some(Self::FeishuCustom),
             "feishu-app" => Some(Self::FeishuApp),
             "telegram" => Some(Self::Telegram),
@@ -42,6 +46,7 @@ impl Platform {
     pub fn id(self) -> &'static str {
         match self {
             Self::GitHub => "github",
+            Self::GitLab => "gitlab",
             Self::FeishuCustom => "feishu-custom",
             Self::FeishuApp => "feishu-app",
             Self::Telegram => "telegram",
@@ -51,6 +56,7 @@ impl Platform {
     pub fn manifest(self) -> &'static str {
         match self {
             Self::GitHub => include_str!("../manifests/github.toml"),
+            Self::GitLab => include_str!("../manifests/gitlab.toml"),
             Self::FeishuCustom => include_str!("../manifests/feishu-custom.toml"),
             Self::FeishuApp => include_str!("../manifests/feishu-app.toml"),
             Self::Telegram => include_str!("../manifests/telegram.toml"),
@@ -62,6 +68,7 @@ pub struct Connection {
     platform: Platform,
     data: IntegrationPluginOpen,
     api: Api,
+    gitlab: gitlab::State,
 }
 
 /// 错误文本在协议上保持固定，不拼接设置、请求或平台响应。
@@ -73,6 +80,7 @@ impl Connection {
     pub fn open(platform: Platform, data: IntegrationPluginOpen) -> Result<(Self, String), InvalidConnection> {
         let supported = match platform {
             Platform::GitHub => &[Capability::ReceiveHttp, Capability::ReplyText][..],
+            Platform::GitLab => &[Capability::ReceivePoll, Capability::ReplyText],
             Platform::FeishuCustom => &[Capability::SendText],
             Platform::FeishuApp | Platform::Telegram => {
                 &[Capability::ReceiveHttp, Capability::SendText, Capability::ReplyText]
@@ -81,9 +89,10 @@ impl Connection {
         if data.capabilities.is_empty() || data.capabilities.iter().any(|c| !supported.contains(c)) {
             return Err(InvalidConnection);
         }
-        let connection = Self { platform, data, api: Api::new() };
+        let connection = Self { platform, data, api: Api::new(), gitlab: gitlab::State::default() };
         let account = match platform {
             Platform::GitHub => github::account(&connection),
+            Platform::GitLab => gitlab::account(&connection),
             Platform::FeishuCustom => feishu::custom_account(&connection),
             Platform::FeishuApp => feishu::app_account(&connection),
             Platform::Telegram => telegram::account(&connection),
@@ -112,7 +121,7 @@ impl Connection {
                     Platform::GitHub => github::event(self, &headers, &payload),
                     Platform::FeishuApp => feishu::event(self, &payload),
                     Platform::Telegram => telegram::event(self, &payload),
-                    Platform::FeishuCustom => None,
+                    Platform::GitLab | Platform::FeishuCustom => None,
                 };
                 match event {
                     Some(event) => IntegrationWebhookResult::Events { events: vec![event] },
@@ -139,11 +148,22 @@ impl Connection {
         }
         let result = match self.platform {
             Platform::GitHub => github::reply(self, request).await,
+            Platform::GitLab => gitlab::reply(self, request).await,
             Platform::FeishuCustom => feishu::send_custom(self, request).await,
             Platform::FeishuApp => feishu::send_app(self, request).await,
             Platform::Telegram => telegram::send(self, request).await,
         };
         result.unwrap_or_else(|error| error)
+    }
+
+    /// 这个连接是否由节点轮询收件。
+    pub fn polls(&self) -> bool {
+        self.allows(Capability::ReceivePoll)
+    }
+
+    pub async fn poll(&mut self, request: IntegrationPluginPoll) -> Result<IntegrationPluginPollResult, PollFailed> {
+        let source = gitlab::Source::new(self).filter(|_| self.polls()).ok_or(PollFailed)?;
+        self.gitlab.poll(&self.api, &source, request.cursor).await
     }
 
     fn allows(&self, capability: Capability) -> bool {
@@ -163,7 +183,11 @@ impl Connection {
     }
 
     fn command(&self) -> Option<&str> {
-        let command = self.config("command").unwrap_or("todo");
+        self.command_or("todo")
+    }
+
+    fn command_or<'a>(&'a self, default: &'a str) -> Option<&'a str> {
+        let command = self.config("command").unwrap_or(default);
         (command.len() <= 32 && command.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then_some(command)
     }
 }

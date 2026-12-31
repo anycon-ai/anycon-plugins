@@ -1,4 +1,5 @@
-//! 发送受限制的平台 HTTPS 请求，向宿主返回脱敏结果。
+//! 发送受限制的平台请求，向宿主返回脱敏结果。固定地址的平台只走 HTTPS；GitLab 的地址由用户配置，
+//! 只有回环地址可以用 HTTP。
 
 use std::future::Future;
 use std::pin::Pin;
@@ -6,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anycon_protocol::integration::IntegrationPluginSendResult as Outcome;
-use http::{header, HeaderMap, Method, Request, StatusCode, Uri};
+use http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -22,6 +23,11 @@ use tower_service::Service;
 
 /// DNS、TCP 和 TLS 合计的时限。要短于整次请求的时限，连不上才能和发出后失联分开。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// GitLab 读接口的总时限和正文上限。一页 100 条评论可能很长。
+const GITLAB_READ: (Duration, usize) = (Duration::from_secs(15), 32 * 1024 * 1024);
+/// GitLab 发评论的总时限和响应上限。宿主给一次投递 10 秒。
+const GITLAB_SEND: (Duration, usize) = (Duration::from_secs(8), 128 * 1024);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -62,7 +68,8 @@ where
         .build(Bounded(connector))
 }
 
-enum TransportError {
+#[derive(Debug)]
+pub(crate) enum TransportError {
     /// 连接没有建立，请求一个字节都没有发出。
     Connect,
     Other,
@@ -70,8 +77,21 @@ enum TransportError {
 
 pub(crate) struct Api<C = HttpsConnector<HttpConnector>> {
     client: Client<Bounded<C>, Full<Bytes>>,
+    /// 只用于回环地址上的 `http://`。
+    loopback: Client<Bounded<C>, Full<Bytes>>,
     #[cfg(test)]
     fake: Option<FakeApi>,
+}
+
+/// 没有解析过的响应，由调用方按自己的结构反序列化。
+pub(crate) struct RawResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Bytes,
+}
+
+pub(crate) fn is_loopback(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "[::1]" | "localhost")
 }
 
 pub(crate) struct Response {
@@ -82,16 +102,16 @@ pub(crate) struct Response {
 
 impl Api {
     pub(crate) fn new() -> Self {
-        #[allow(deprecated)]
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(provider)
-            .expect("the ring provider supports the enabled TLS versions")
-            .https_only()
-            .enable_http1()
-            .build();
+        let tls = || {
+            #[allow(deprecated)]
+            let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+            HttpsConnectorBuilder::new()
+                .with_provider_and_webpki_roots(provider)
+                .expect("the ring provider supports the enabled TLS versions")
+        };
         Self {
-            client: client(connector),
+            client: client(tls().https_only().enable_http1().build()),
+            loopback: client(tls().https_or_http().enable_http1().build()),
             #[cfg(test)]
             fake: None,
         }
@@ -189,18 +209,67 @@ where
         if let Some(fake) = &self.fake {
             return fake.respond(request).await.map_err(|()| TransportError::Other);
         }
-        let response = self.client.request(request).await.map_err(|error| {
-            if error.is_connect() {
-                TransportError::Connect
-            } else {
-                TransportError::Other
-            }
-        })?;
-        let (parts, body) = response.into_parts();
-        let bytes = Limited::new(body, 128 * 1024).collect().await.map_err(|_| TransportError::Other)?.to_bytes();
-        let data = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        Ok(Response { status: parts.status, headers: parts.headers, data })
+        let response = exchange(&self.client, request, 128 * 1024).await?;
+        let data = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        Ok(Response { status: response.status, headers: response.headers, data })
     }
+
+    /// 向 GitLab 发一次请求：有正文是 POST，没有是 GET。状态码不在这里判断。
+    pub(crate) async fn gitlab(
+        &self,
+        url: &str,
+        token: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<RawResponse, TransportError> {
+        // 这两步失败时一个字节都没发出。
+        let uri: Uri = url.parse().map_err(|_| TransportError::Connect)?;
+        let mut token = HeaderValue::from_str(token).map_err(|_| TransportError::Connect)?;
+        token.set_sensitive(true);
+        let plain = uri.scheme_str() == Some("http") && uri.host().is_some_and(is_loopback);
+        let (method, (limit, size)) =
+            if body.is_some() { (Method::POST, GITLAB_SEND) } else { (Method::GET, GITLAB_READ) };
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::USER_AGENT, "anycon-plugins")
+            .header(header::ACCEPT, "application/json")
+            .header("private-token", token);
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let request =
+            request.body(Full::new(Bytes::from(body.unwrap_or_default()))).map_err(|_| TransportError::Connect)?;
+        let client = if plain { &self.loopback } else { &self.client };
+        tokio::time::timeout(limit, async {
+            #[cfg(test)]
+            if let Some(fake) = &self.fake {
+                return fake.respond_raw(request).await;
+            }
+            exchange(client, request, size).await
+        })
+        .await
+        .map_err(|_| TransportError::Other)?
+    }
+}
+
+async fn exchange<C>(
+    client: &Client<Bounded<C>, Full<Bytes>>,
+    request: Request<Full<Bytes>>,
+    limit: usize,
+) -> Result<RawResponse, TransportError>
+where
+    Bounded<C>: Connect + Clone + Send + Sync + 'static,
+{
+    let response = client.request(request).await.map_err(|error| {
+        if error.is_connect() {
+            TransportError::Connect
+        } else {
+            TransportError::Other
+        }
+    })?;
+    let (parts, body) = response.into_parts();
+    let body = Limited::new(body, limit).collect().await.map_err(|_| TransportError::Other)?.to_bytes();
+    Ok(RawResponse { status: parts.status, headers: parts.headers, body })
 }
 
 fn github_rate_limit(headers: &HeaderMap) -> Option<u64> {
@@ -247,6 +316,15 @@ mod fake {
     pub(crate) enum FakeResponse {
         Reply(Response),
         Timeout,
+        /// 原始响应，`delay` 之后返回。
+        Raw {
+            status: StatusCode,
+            headers: HeaderMap,
+            body: Vec<u8>,
+            delay: Duration,
+        },
+        /// 连接没有建立。
+        Refused,
     }
 
     impl FakeResponse {
@@ -261,7 +339,7 @@ mod fake {
     }
 
     impl FakeApi {
-        pub(super) async fn respond(&self, request: Request<Full<Bytes>>) -> Result<Response, ()> {
+        async fn next(&self, request: Request<Full<Bytes>>) -> FakeResponse {
             let (parts, body) = request.into_parts();
             let bytes = body.collect().await.unwrap().to_bytes();
             self.requests.lock().unwrap().push(RecordedRequest {
@@ -270,10 +348,26 @@ mod fake {
                 headers: parts.headers,
                 data: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
             });
-            let response = self.responses.lock().unwrap().pop_front().expect("unexpected platform request");
-            match response {
+            self.responses.lock().unwrap().pop_front().expect("unexpected platform request")
+        }
+
+        pub(super) async fn respond(&self, request: Request<Full<Bytes>>) -> Result<Response, ()> {
+            match self.next(request).await {
                 FakeResponse::Reply(response) => Ok(response),
                 FakeResponse::Timeout => std::future::pending().await,
+                _ => panic!("a raw response was queued for a JSON request"),
+            }
+        }
+
+        pub(super) async fn respond_raw(&self, request: Request<Full<Bytes>>) -> Result<RawResponse, TransportError> {
+            match self.next(request).await {
+                FakeResponse::Raw { status, headers, body, delay } => {
+                    tokio::time::sleep(delay).await;
+                    Ok(RawResponse { status, headers, body: body.into() })
+                }
+                FakeResponse::Timeout => std::future::pending().await,
+                FakeResponse::Refused => Err(TransportError::Connect),
+                FakeResponse::Reply(_) => panic!("a JSON response was queued for a raw request"),
             }
         }
     }
@@ -315,11 +409,11 @@ mod tests {
         }
     }
 
-    fn plain<C>(connector: C) -> Api<C>
+    fn plain<C: Clone>(connector: C) -> Api<C>
     where
         Bounded<C>: Connect + Clone + Send + Sync + 'static,
     {
-        Api { client: client(connector), fake: None }
+        Api { client: client(connector.clone()), loopback: client(connector), fake: None }
     }
 
     fn post(address: std::net::SocketAddr) -> Request<Full<Bytes>> {
@@ -393,5 +487,77 @@ mod tests {
         assert!(matches!(send(true).await, Err(Outcome::Retry { retry_after_ms: Some(60_000) })));
         assert!(matches!(send(true).await, Err(Outcome::Unauthorized)));
         assert!(matches!(send(false).await, Err(Outcome::Unauthorized)));
+    }
+
+    async fn serve_once(listener: TcpListener, response: &'static str) -> String {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut chunk = [0; 1024];
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&chunk[..count]);
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+        String::from_utf8(request).unwrap()
+    }
+
+    #[tokio::test]
+    async fn gitlab_allows_plain_http_on_loopback_and_does_not_follow_redirects() {
+        for bind in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = TcpListener::bind(bind).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(serve_once(
+                listener,
+                "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:9/\r\ncontent-length: 5\r\n\r\nmoved",
+            ));
+            let response = Api::new().gitlab(&format!("http://{address}/x"), "glpat-synthetic", None).await.unwrap();
+            assert_eq!(response.status, StatusCode::FOUND);
+            assert_eq!(&response.body[..], b"moved");
+            let request = server.await.unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /x http/1.1\r\n"));
+            assert!(request.contains("\r\nprivate-token: glpat-synthetic\r\n"));
+            assert!(request.contains("\r\nuser-agent: anycon-plugins\r\n"));
+        }
+    }
+
+    #[tokio::test]
+    async fn gitlab_refuses_plain_http_away_from_loopback_before_connecting() {
+        let result = Api::new().gitlab("http://gitlab.example.com/x", "glpat-synthetic", None).await;
+        assert!(matches!(result, Err(TransportError::Connect)));
+    }
+
+    #[tokio::test]
+    async fn gitlab_tells_a_refused_connection_from_a_dropped_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}/x");
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            drop(socket);
+        });
+        let api = Api::new();
+        let dropped = api.gitlab(&url, "glpat-synthetic", Some(b"{}".to_vec())).await;
+        assert!(matches!(dropped, Err(TransportError::Other)));
+        server.await.unwrap();
+        let refused = api.gitlab(&url, "glpat-synthetic", Some(b"{}".to_vec())).await;
+        assert!(matches!(refused, Err(TransportError::Connect)));
+    }
+
+    #[tokio::test]
+    async fn gitlab_bounds_the_response_to_a_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let head = b"HTTP/1.1 201 Created\r\ncontent-length: 200000\r\n\r\n";
+            socket.write_all(head).await.unwrap();
+            let _ = socket.write_all(&vec![b'a'; 200_000]).await;
+        });
+        let result = Api::new().gitlab(&format!("http://{address}/x"), "glpat-synthetic", Some(b"{}".to_vec())).await;
+        assert!(matches!(result, Err(TransportError::Other)));
+        server.abort();
     }
 }

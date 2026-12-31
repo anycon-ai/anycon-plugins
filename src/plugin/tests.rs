@@ -1,6 +1,6 @@
 //! 验证官方平台的真实请求构造与状态处理，不建立外部连接。
 
-use anycon_protocol::integration::IntegrationFields;
+use anycon_protocol::integration::{IntegrationFields, IntegrationPluginManifest};
 use http::{header, Method, StatusCode};
 use ring::hmac;
 use serde_json::json;
@@ -265,4 +265,48 @@ async fn telegram_checks_that_the_sent_message_landed_outside_or_inside_the_topi
     );
     assert!(matches!(connection.send(reply("[-14,7,77]")).await, Outcome::Sent { .. }));
     assert!(matches!(connection.send(reply("[-14,7,77]")).await, Outcome::Uncertain));
+}
+
+/// 代码里形如 `名字.动作` 的字符串就是事件名。
+fn emitted(source: &str) -> std::collections::BTreeSet<&str> {
+    let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    source
+        .split('"')
+        .filter(|text| text.split_once('.').is_some_and(|(left, right)| word(left) && word(right)))
+        .collect()
+}
+
+#[test]
+fn every_manifest_parses_and_declares_the_events_the_code_emits() {
+    for (platform, source) in [
+        (Platform::GitHub, include_str!("github.rs")),
+        (Platform::GitLab, include_str!("gitlab.rs")),
+        (Platform::FeishuCustom, ""),
+        (Platform::FeishuApp, include_str!("feishu.rs")),
+        (Platform::Telegram, include_str!("telegram.rs")),
+    ] {
+        let manifest: IntegrationPluginManifest = toml::from_str(platform.manifest()).unwrap();
+        assert_eq!(manifest.id, platform.id());
+        assert_eq!(manifest.args, ["run", platform.id()]);
+        assert!(Platform::parse(&manifest.id).is_some());
+        let declared: std::collections::BTreeSet<_> = manifest.events.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(emitted(source), declared, "{}", manifest.id);
+    }
+}
+
+#[test]
+fn gitlab_manifest_marks_only_comments_as_replyable_messages() {
+    let manifest: IntegrationPluginManifest = toml::from_str(Platform::GitLab.manifest()).unwrap();
+    assert_eq!(manifest.version, "1.0.0");
+    assert_eq!(manifest.capabilities, [Capability::ReceivePoll, Capability::ReplyText]);
+    assert_eq!(manifest.sender_config.as_deref(), Some("allowed_senders"));
+    assert_eq!(manifest.secrets["access_token"], [Capability::ReceivePoll, Capability::ReplyText]);
+    assert_eq!(manifest.source_fields, fields(&[("project_id", "project_id")]));
+    for event in &manifest.events {
+        let comment = event.name == "merge_request_comment.created";
+        assert_eq!(event.kind == Kind::Message, comment, "{}", event.name);
+        assert_eq!(event.reply, comment, "{}", event.name);
+        assert!(event.label.contains_key("en") && event.label.contains_key("zh"));
+    }
+    assert!(manifest.fields.iter().all(|f| f.label.contains_key("en") && f.label.contains_key("zh")));
 }

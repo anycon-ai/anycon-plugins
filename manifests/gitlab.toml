@@ -1,0 +1,81 @@
+id = "gitlab"
+version = "1.0.0"
+protocol = 1
+entry = "platform-plugin"
+args = ["run", "gitlab"]
+capabilities = ["receive.poll", "reply.text"]
+sender_config = "allowed_senders"
+
+[secrets]
+access_token = ["receive.poll", "reply.text"]
+
+[label]
+zh = "GitLab"
+en = "GitLab"
+
+[source_fields]
+project_id = "project_id"
+
+[[fields]]
+key = "base_url"
+kind = "text"
+required = true
+label = { en = "GitLab address (https://…)", zh = "GitLab 地址（https://…）" }
+
+[[fields]]
+key = "project_id"
+kind = "id"
+required = true
+label = { en = "Numeric project ID", zh = "项目数字 ID" }
+
+[[fields]]
+key = "allowed_senders"
+kind = "text"
+label = { en = "Allowed GitLab user IDs, comma-separated (for task comments)", zh = "允许发任务的 GitLab 用户 ID，以逗号分隔" }
+
+[[fields]]
+key = "command"
+kind = "text"
+label = { en = "Comment command (default: anycon)", zh = "评论指令（默认 anycon）" }
+
+[[fields]]
+key = "poll_interval"
+kind = "text"
+label = { en = "Seconds between reads, 5 to 3600 (default: 30)", zh = "读取间隔秒数，5 到 3600（默认 30）" }
+
+[[events]]
+name = "merge_request.opened"
+kind = "signal"
+label = { en = "Merge request opened", zh = "合并请求已打开" }
+filters = ["project_id", "number"]
+
+[[events]]
+name = "merge_request.merged"
+kind = "signal"
+label = { en = "Merge request merged", zh = "合并请求已合并" }
+filters = ["project_id", "number"]
+
+[[events]]
+name = "merge_request.closed"
+kind = "signal"
+label = { en = "Merge request closed", zh = "合并请求已关闭" }
+filters = ["project_id", "number"]
+
+[[events]]
+name = "merge_request.approved"
+kind = "signal"
+label = { en = "Merge request approved", zh = "合并请求已批准" }
+filters = ["project_id", "number"]
+
+[[events]]
+name = "pipeline.failed"
+kind = "signal"
+label = { en = "Pipeline failed", zh = "流水线失败" }
+filters = ["project_id", "pipeline_id", "ref", "number"]
+
+[[events]]
+name = "merge_request_comment.created"
+kind = "message"
+label = { en = "GitLab comment task", zh = "GitLab 评论任务" }
+filters = ["project_id", "number", "comment_id"]
+reply = true

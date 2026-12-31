@@ -11,6 +11,8 @@ publish = false
 [[bin]]
 name = "platform-plugin-under-test"
 path = "../src/main.rs"
+# 入口自带的测试在插件包里运行。
+test = false
 
 [dependencies]
 anycon-plugins = { path = ".." }
@@ -21,6 +23,7 @@ tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
 anycon-daemon = { git = "https://github.com/anycon-ai/anycon", rev = "023bad82e9a094e0346a5f8c4f35c7e6802882f1", features = ["testing"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
 hex = "0.4"
 ring = "0.17.14"
 tempfile = "3.27.0"

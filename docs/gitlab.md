@@ -37,7 +37,7 @@ anycon integration rule pipeline.failed send --source "$GL_ID" \
 
 | 设置 | 必填 | 说明 |
 |---|---|---|
-| `base_url` | 是 | GitLab 的地址，可以带子路径，例如 `https://example.com/gitlab`。必须是 `https://`，只有本机回环地址可以用 `http://` |
+| `base_url` | 是 | GitLab 的地址，可以带子路径，例如 `https://example.com/gitlab`，最长 200 个字符。必须是 `https://`，只有本机回环地址可以用 `http://` |
 | `project_id` | 是 | 项目的数字 ID。一个连接对应一个项目 |
 | `allowed_senders` | 要收评论时填 | 允许发任务的 GitLab 用户数字 ID，用逗号分隔。不填就不收评论 |
 | `command` | 否 | 评论指令，缺省 `anycon`。不能用 GitLab 自己的[快捷命令](https://docs.gitlab.com/user/project/quick_actions/)，例如 `todo` |
@@ -63,8 +63,8 @@ anycon integration rule pipeline.failed send --source "$GL_ID" \
 ## 会怎样工作
 
 - **只收配置之后的事。** 第一次只记下当前时间，不补以前的事件。
-- **关机不会漏。** 开机后从上次的位置接着取，最多补最近 7 天。
-- **回复是一条普通评论。** 发在原 MR 下，能看到 MR 的人都能看到。像 `/merge` 这样会被 GitLab 执行的行，前面会加一个反斜杠，显示出来不变。
+- **关机、暂停、断网或令牌失效都不会漏。** 恢复后从上次的位置接着取，最多补最近 7 天。换令牌重新配置后也是这样。
+- **回复是一条普通评论。** 发在原 MR 下，能看到 MR 的人都能看到。像 `/merge` 这样会被 GitLab 执行的行，前面会加一个反斜杠，显示出来不变（写在代码块里的这类行会看到这个反斜杠）。
 - **内部评论可以变成任务，但不能回复**，因为回复会公开。
 - **连不上或令牌失效时，连接显示失败。** 节点会自动重试，间隔逐渐拉长到约一分钟。换令牌用 `anycon integration configure gitlab --id <连接 ID> …` 重新配置。
 - **证书要由公网受信任的机构签发。** 暂不支持自签名证书和公司内部的 CA。
@@ -73,6 +73,8 @@ anycon integration rule pipeline.failed send --source "$GL_ID" \
 
 - 每一轮最多三个列表请求：`/projects/:id/events?target_type=merge_request`、`/projects/:id/events?action=commented`、`/projects/:id/pipelines?status=failed`。每条失败的流水线再读一次详情取 `finished_at`，列表里没有这个字段。
 - 用 `action=commented` 取评论，不用 `target_type=note`：代码行上的评论类型是 `DiffNote`，后者会漏掉它。
+- 单次读取超过 15 秒就先返回，下次接着读；遇到限流按 `Retry-After` 等待。
+- 一个列表一轮最多读 500 页（5 万条），超出的更早记录不再读。
 - 列表都从新到旧读，遇到比起点旧的就停。这样翻页期间新增的记录只会造成重复，不会造成遗漏。
 - 一页的条数可能少于 `per_page`，后面仍有下一页。翻页只看响应头 `x-next-page`。
 - 不依赖事件的 `id`。评论按评论 ID 去重，MR 动态按编号、动作和时间去重，流水线按流水线 ID 和完成时间去重。
