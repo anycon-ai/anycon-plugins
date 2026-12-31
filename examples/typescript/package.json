@@ -1,0 +1,20 @@
+{
+  "name": "anycon-plugin-example-hello",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc",
+    "build": "node build.mjs",
+    "test": "npm run build && node --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2",
+    "typescript": "7.1.2"
+  }
+}

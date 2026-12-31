@@ -1,0 +1,46 @@
+id = "example.hello"
+version = "0.1.0"
+protocol = 1
+runtime = "node"
+entry = "plugin.mjs"
+capabilities = ["receive.http", "send.text"]
+sender_config = "allowed_senders"
+
+[label]
+zh = "示例聊天"
+en = "Example chat"
+
+[secrets]
+receive_token = ["receive.http"]
+send_token = ["send.text"]
+
+[source_fields]
+workspace_id = "workspace_id"
+
+[http]
+content_types = ["application/json"]
+headers = ["x-example-token"]
+timeout_ms = 3000
+
+[[fields]]
+key = "workspace_id"
+kind = "id"
+required = true
+label = { en = "Workspace ID", zh = "工作区 ID" }
+
+[[fields]]
+key = "allowed_senders"
+kind = "text"
+label = { en = "Allowed sender IDs, comma-separated (required for inbound)", zh = "允许发消息的用户 ID，以逗号分隔（收件必填）" }
+
+[[fields]]
+key = "send_url"
+kind = "text"
+label = { en = "Send URL (required for sending)", zh = "发送地址（发信必填）" }
+
+[[events]]
+name = "message.received"
+kind = "message"
+label = { en = "Example chat message", zh = "示例聊天消息" }
+filters = ["workspace_id"]
+reply = false
