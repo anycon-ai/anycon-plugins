@@ -1,0 +1,81 @@
+# plugins：插件自己的格式、静态检查和测试，三个系统。
+# host：和真实节点一起跑。要编译整个 daemon，所以单独一项。
+# typescript：第三方作者照抄的示例。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  plugins:
+    name: plugins (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --locked -p anycon-plugins --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked -p anycon-plugins
+
+  host:
+    name: host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: build the TypeScript example
+        working-directory: examples/typescript
+        run: npm ci && npm run build
+      - name: cargo clippy
+        run: cargo clippy --locked -p anycon-plugins-host-tests --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked -p anycon-plugins-host-tests -- --include-ignored
+
+  typescript:
+    name: typescript (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - name: npm ci, typecheck and test
+        working-directory: examples/typescript
+        run: |
+          npm ci
+          npm run typecheck
+          npm test

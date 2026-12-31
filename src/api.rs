@@ -109,7 +109,7 @@ impl Api {
         let mut request = Request::builder()
             .method(method)
             .uri(format!("https://{host}{path}"))
-            .header(header::USER_AGENT, "anycon-integration-platforms");
+            .header(header::USER_AGENT, "anycon-plugins");
         if host == "api.github.com" {
             request = request
                 .header(header::ACCEPT, "application/vnd.github+json")

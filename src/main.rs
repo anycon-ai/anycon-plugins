@@ -6,7 +6,7 @@ use std::{
     process::ExitCode,
 };
 
-use anycon_integration_platforms::plugin::{configure_telegram_webhook, Connection, Platform, TelegramSetupError};
+use anycon_plugins::plugin::{configure_telegram_webhook, Connection, Platform, TelegramSetupError};
 use anycon_protocol::{
     integration::{IntegrationPluginInitialize, IntegrationPluginOpened, INTEGRATION_PLUGIN_PROTOCOL},
     ErrorCode, RpcError, RpcMessage, RpcRequest,
@@ -36,7 +36,7 @@ async fn main() -> ExitCode {
         (Some("telegram-webhook"), _, 1) => run_telegram_setup(false).await,
         (Some("telegram-webhook"), _, 2) if args[1] == "--replace-existing" => run_telegram_setup(true).await,
         (Some("telegram-webhook"), _, 2) if args[1] == "--help" => {
-            eprintln!("Usage: anycon-integration-platforms telegram-webhook [--replace-existing]");
+            eprintln!("Usage: anycon-plugins telegram-webhook [--replace-existing]");
             eprintln!(
                 "Pipe a JSON object with callback_url, bot_token, and secret_token. Pending updates are retained."
             );
@@ -46,8 +46,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("Usage: anycon-integration-platforms package <github|feishu-custom|feishu-app|telegram> <new-directory>");
-            eprintln!("       anycon-integration-platforms telegram-webhook --help");
+            eprintln!("Usage: anycon-plugins package <github|feishu-custom|feishu-app|telegram> <new-directory>");
+            eprintln!("       anycon-plugins telegram-webhook --help");
             ExitCode::from(2)
         }
     }

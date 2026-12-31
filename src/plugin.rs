@@ -13,12 +13,12 @@ use anycon_protocol::integration::{
     IntegrationPluginOpen, IntegrationPluginSend, IntegrationPluginSendResult as Outcome, IntegrationWebhookRequest,
     IntegrationWebhookResult,
 };
+use anycon_webhook_verify::{secret, verify, Verified, BODY_LIMIT};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
 
 use crate::api::Api;
-use crate::{verify, Verified, BODY_LIMIT};
 
 #[derive(Clone, Copy)]
 pub enum Platform {
@@ -155,7 +155,7 @@ impl Connection {
     }
 
     fn secret(&self, key: &str) -> Option<&str> {
-        super::secret(&self.data.secrets, key).ok()
+        secret(&self.data.secrets, key).ok()
     }
 
     fn sender_allowed(&self, sender: &str) -> bool {

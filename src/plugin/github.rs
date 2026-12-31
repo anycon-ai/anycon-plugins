@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anycon_protocol::integration::{
     IntegrationEvent, IntegrationFields, IntegrationPluginSend, IntegrationPluginSendResult as Outcome,
 };
+use anycon_webhook_verify::header;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
@@ -17,7 +18,7 @@ use ring::{
 use serde_json::{json, Value};
 
 use super::{command_text, message, positive_id, positive_number, signal, Capability, Connection};
-use crate::{api::sent, header};
+use crate::api::sent;
 
 pub(super) fn account(connection: &Connection) -> Option<String> {
     let repo = connection.config("repository_id").and_then(positive_number)?;

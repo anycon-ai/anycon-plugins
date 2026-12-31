@@ -1,7 +1,5 @@
 //! 用真实插件进程和回环 HTTP 验证 GitHub 指令的收件流程。
 
-#![cfg(feature = "plugin")]
-
 use std::net::{SocketAddr, TcpListener};
 use std::time::Duration;
 
@@ -35,7 +33,7 @@ async fn exercise() {
     let mut daemon = TestDaemon::start_with(&[("integration_listen", &listen_setting)], false).await;
     let package = tempfile::tempdir().unwrap();
     let package = package.path().join("github");
-    let result = Command::new(env!("CARGO_BIN_EXE_anycon-integration-platforms"))
+    let result = Command::new(env!("CARGO_BIN_EXE_platform-plugin-under-test"))
         .args(["package", "github"])
         .arg(&package)
         .kill_on_drop(true)
