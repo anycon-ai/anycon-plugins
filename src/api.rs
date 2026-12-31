@@ -23,6 +23,8 @@ use tower_service::Service;
 
 /// DNS、TCP 和 TLS 合计的时限。要短于整次请求的时限，连不上才能和发出后失联分开。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// GitLab 读取的连接时限。内网 DNS 第一台服务器不通时，换到第二台要 5 秒。
+const GITLAB_READ_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// GitLab 读接口的总时限和正文上限。一页 100 条评论可能很长。
 const GITLAB_READ: (Duration, usize) = (Duration::from_secs(15), 32 * 1024 * 1024);
@@ -33,7 +35,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// 给建立连接的整个过程加时限。超时作为连接器错误返回，客户端将其归为连接阶段失败。
 #[derive(Clone)]
-pub(crate) struct Bounded<C>(C);
+pub(crate) struct Bounded<C>(C, Duration);
 
 impl<C> Service<Uri> for Bounded<C>
 where
@@ -51,12 +53,13 @@ where
     }
 
     fn call(&mut self, destination: Uri) -> Self::Future {
+        let limit = self.1;
         let connecting = self.0.call(destination);
-        Box::pin(async move { tokio::time::timeout(CONNECT_TIMEOUT, connecting).await?.map_err(Into::into) })
+        Box::pin(async move { tokio::time::timeout(limit, connecting).await?.map_err(Into::into) })
     }
 }
 
-fn client<C>(connector: C) -> Client<Bounded<C>, Full<Bytes>>
+fn client<C>(connector: C, connect_timeout: Duration) -> Client<Bounded<C>, Full<Bytes>>
 where
     Bounded<C>: Connect + Clone + Send + Sync + 'static,
 {
@@ -65,7 +68,7 @@ where
     Client::builder(TokioExecutor::new())
         .retry_canceled_requests(false)
         .pool_max_idle_per_host(0)
-        .build(Bounded(connector))
+        .build(Bounded(connector, connect_timeout))
 }
 
 #[derive(Debug)]
@@ -77,8 +80,9 @@ pub(crate) enum TransportError {
 
 pub(crate) struct Api<C = HttpsConnector<HttpConnector>> {
     client: Client<Bounded<C>, Full<Bytes>>,
-    /// 只用于回环地址上的 `http://`。
-    loopback: Client<Bounded<C>, Full<Bytes>>,
+    /// GitLab 的读和发。连接器接受 `http://`，`gitlab` 只对回环地址放行。
+    gitlab_read: Client<Bounded<C>, Full<Bytes>>,
+    gitlab_send: Client<Bounded<C>, Full<Bytes>>,
     #[cfg(test)]
     fake: Option<FakeApi>,
 }
@@ -109,9 +113,11 @@ impl Api {
                 .with_provider_and_webpki_roots(provider)
                 .expect("the ring provider supports the enabled TLS versions")
         };
+        let gitlab = || tls().https_or_http().enable_http1().build();
         Self {
-            client: client(tls().https_only().enable_http1().build()),
-            loopback: client(tls().https_or_http().enable_http1().build()),
+            client: client(tls().https_only().enable_http1().build(), CONNECT_TIMEOUT),
+            gitlab_read: client(gitlab(), GITLAB_READ_CONNECT_TIMEOUT),
+            gitlab_send: client(gitlab(), CONNECT_TIMEOUT),
             #[cfg(test)]
             fake: None,
         }
@@ -225,9 +231,15 @@ where
         let uri: Uri = url.parse().map_err(|_| TransportError::Connect)?;
         let mut token = HeaderValue::from_str(token).map_err(|_| TransportError::Connect)?;
         token.set_sensitive(true);
-        let plain = uri.scheme_str() == Some("http") && uri.host().is_some_and(is_loopback);
-        let (method, (limit, size)) =
-            if body.is_some() { (Method::POST, GITLAB_SEND) } else { (Method::GET, GITLAB_READ) };
+        let loopback_http = uri.scheme_str() == Some("http") && uri.host().is_some_and(is_loopback);
+        if uri.scheme_str() != Some("https") && !loopback_http {
+            return Err(TransportError::Connect);
+        }
+        let (method, client, (limit, size)) = if body.is_some() {
+            (Method::POST, &self.gitlab_send, GITLAB_SEND)
+        } else {
+            (Method::GET, &self.gitlab_read, GITLAB_READ)
+        };
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -239,7 +251,6 @@ where
         }
         let request =
             request.body(Full::new(Bytes::from(body.unwrap_or_default()))).map_err(|_| TransportError::Connect)?;
-        let client = if plain { &self.loopback } else { &self.client };
         tokio::time::timeout(limit, async {
             #[cfg(test)]
             if let Some(fake) = &self.fake {
@@ -416,7 +427,12 @@ mod tests {
     where
         Bounded<C>: Connect + Clone + Send + Sync + 'static,
     {
-        Api { client: client(connector.clone()), loopback: client(connector), fake: None }
+        Api {
+            client: client(connector.clone(), CONNECT_TIMEOUT),
+            gitlab_read: client(connector.clone(), GITLAB_READ_CONNECT_TIMEOUT),
+            gitlab_send: client(connector, CONNECT_TIMEOUT),
+            fake: None,
+        }
     }
 
     fn post(address: std::net::SocketAddr) -> Request<Full<Bytes>> {
@@ -562,6 +578,16 @@ mod tests {
         let result = Api::new().gitlab(&format!("http://{address}/x"), "glpat-synthetic", Some(b"{}".to_vec())).await;
         assert!(matches!(result, Err(TransportError::Other)));
         server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gitlab_waits_longer_to_connect_for_a_read_than_for_a_send() {
+        for (body, seconds) in [(None, 10), (Some(b"{}".to_vec()), 3)] {
+            let began = tokio::time::Instant::now();
+            let result = plain(Hanging).gitlab("https://gitlab.example.com/x", "glpat-synthetic", body).await;
+            assert!(matches!(result, Err(TransportError::Connect)));
+            assert_eq!(began.elapsed(), Duration::from_secs(seconds));
+        }
     }
 
     #[tokio::test]

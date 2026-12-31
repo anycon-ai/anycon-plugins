@@ -40,6 +40,111 @@ const BATCH_BYTES: usize = 1024 * 1024 - 4096;
 /// 宿主对一个字段值的上限。
 const FIELD_LIMIT: usize = 512;
 
+/// GitLab 自己的快捷命令，取自它的源码 `lib/gitlab/quick_actions`，另加 `cc` 和旧版本的 `wip`。
+/// 只有命令的评论会被 GitLab 执行掉，不会保存，所以不能用作评论指令。
+const QUICK_ACTIONS: [&str; 100] = [
+    "add_child",
+    "add_contacts",
+    "add_email",
+    "approve",
+    "assign",
+    "assign_reviewer",
+    "award",
+    "blocked_by",
+    "blocks",
+    "board_move",
+    "cc",
+    "checkin_reminder",
+    "child_epic",
+    "clear_health_status",
+    "clear_weight",
+    "clone",
+    "close",
+    "confidential",
+    "convert_to_ticket",
+    "copy_metadata",
+    "create_merge_request",
+    "decision",
+    "done",
+    "draft",
+    "due",
+    "duplicate",
+    "epic",
+    "estimate",
+    "estimate_time",
+    "health_status",
+    "internal_note",
+    "iteration",
+    "label",
+    "labels",
+    "link",
+    "lock",
+    "merge",
+    "milestone",
+    "move",
+    "page",
+    "parent_epic",
+    "promote",
+    "promote_to",
+    "promote_to_incident",
+    "publish",
+    "q",
+    "react",
+    "ready",
+    "reassign",
+    "reassign_reviewer",
+    "rebase",
+    "relabel",
+    "relate",
+    "remove_child",
+    "remove_child_epic",
+    "remove_contacts",
+    "remove_due_date",
+    "remove_email",
+    "remove_epic",
+    "remove_estimate",
+    "remove_iteration",
+    "remove_label",
+    "remove_milestone",
+    "remove_parent",
+    "remove_parent_epic",
+    "remove_reviewer",
+    "remove_time_estimate",
+    "remove_time_spent",
+    "remove_zoom",
+    "reopen",
+    "request_changes",
+    "request_review",
+    "reviewer",
+    "run_pipeline",
+    "set_parent",
+    "severity",
+    "shrug",
+    "spend",
+    "spend_time",
+    "spent",
+    "status",
+    "submit_review",
+    "subscribe",
+    "tableflip",
+    "tag",
+    "target_branch",
+    "timeline",
+    "title",
+    "todo",
+    "type",
+    "unapprove",
+    "unassign",
+    "unassign_reviewer",
+    "unlabel",
+    "unlink",
+    "unlock",
+    "unsubscribe",
+    "weight",
+    "wip",
+    "zoom",
+];
+
 /// 轮询失败的固定说明，不含令牌、地址和响应内容。
 #[derive(Debug, thiserror::Error)]
 #[error("GitLab request failed")]
@@ -97,25 +202,35 @@ fn poll_interval(connection: &Connection) -> Option<Duration> {
     (5..=3600).contains(&seconds).then(|| Duration::from_secs(seconds))
 }
 
-/// GitLab 自己会执行 `/todo`，只有命令的评论不会保存。
 fn comment_command(connection: &Connection) -> Option<&str> {
-    connection.command_or("anycon").filter(|command| *command != "todo")
+    connection.command_or("anycon").filter(|command| !QUICK_ACTIONS.contains(command))
 }
 
-/// 项目接口的地址和项目 ID。
+/// 规范化的地址和项目 ID。
 fn project(connection: &Connection) -> Option<(String, u64)> {
     let base = base_url(connection.config("base_url")?)?;
     let project = connection.config("project_id").and_then(positive_number)?;
-    Some((format!("{base}/api/v4/projects/{project}"), project))
+    Some((base, project))
+}
+
+fn api_url(base: &str, project: u64) -> String {
+    format!("{base}/api/v4/projects/{project}")
+}
+
+/// 逗号分隔的用户数字 ID。写错一项就会有人的评论一直收不到，所以整个设置都拒绝。
+fn sender_ids(value: &str) -> bool {
+    value.split(',').all(|id| positive_number(id.trim()).is_some())
 }
 
 pub(super) fn account(connection: &Connection) -> Option<String> {
-    let base = base_url(connection.config("base_url")?)?;
-    let project = connection.config("project_id").and_then(positive_number)?;
+    let (base, project) = project(connection)?;
     access_token(connection)?;
     if connection.allows(Capability::ReceivePoll) {
         poll_interval(connection)?;
         comment_command(connection)?;
+        if !connection.config("allowed_senders").is_none_or(sender_ids) {
+            return None;
+        }
     }
     Some(format!("{base}#{project}"))
 }
@@ -133,9 +248,9 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn new(connection: &Connection) -> Option<Self> {
-        let (api_url, project) = project(connection)?;
+        let (base, project) = project(connection)?;
         Some(Self {
-            api_url,
+            api_url: api_url(&base, project),
             project,
             token: access_token(connection)?.to_owned(),
             interval: poll_interval(connection)?,
@@ -562,17 +677,17 @@ impl State {
         cursor
     }
 
-    /// 取出下一批，条数和编码大小都不超过上限。
+    /// 取出下一批，条数和编码大小都不超过上限，一批里只有一种事件。
     fn batch(&mut self) -> IntegrationPluginPollResult {
         let Some(mut ready) = self.ready.take() else {
             return nothing();
         };
-        let mut events = Vec::new();
+        let mut events: Vec<IntegrationEvent> = Vec::new();
         let mut bytes = 0;
         while events.len() < BATCH_EVENTS {
             let Some(next) = ready.events.front() else { break };
             let size = serde_json::to_vec(next).map_or(0, |v| v.len() + 1);
-            if !events.is_empty() && bytes + size > BATCH_BYTES {
+            if events.first().is_some_and(|first| first.kind != next.kind || bytes + size > BATCH_BYTES) {
                 break;
             }
             bytes += size;
@@ -605,7 +720,8 @@ impl State {
         };
         let seen: HashSet<_> = round.pipelines.into_iter().collect();
         self.details.retain(|key, _| seen.contains(key));
-        round.events.sort_by_key(|(at, _)| *at);
+        // 提醒排在评论任务前面：节点的待处理满了会整批拒绝，不能连提醒一起挡住。
+        round.events.sort_by_key(|(at, event)| (event.kind == Kind::Message, *at));
         self.ready = Some(Ready {
             start: window.start,
             at: window.at,
@@ -774,6 +890,7 @@ fn nothing() -> IntegrationPluginPollResult {
 
 /// 让 GitLab 不把评论里的行当快捷命令执行。GitLab 先删掉所有 `\r` 再匹配行首，这里照做。
 fn escape_quick_actions(text: &str) -> String {
+    // GitLab 匹配命令时忽略大小写，`K`（U+212A）这样的字母也算。
     let text = text.replace('\r', "");
     let lines: Vec<_> = text
         .split('\n')
@@ -782,7 +899,7 @@ fn escape_quick_actions(text: &str) -> String {
             let Some(name) = command.strip_prefix('/') else {
                 return line.to_owned();
             };
-            let end = name.find(|c: char| !(c.is_ascii_alphabetic() || c == '_')).unwrap_or(name.len());
+            let end = name.find(|c: char| !(c.is_alphabetic() || c == '_')).unwrap_or(name.len());
             if end == 0 || name[end..].chars().next().is_some_and(|c| !c.is_whitespace()) {
                 return line.to_owned();
             }
@@ -793,12 +910,12 @@ fn escape_quick_actions(text: &str) -> String {
 }
 
 pub(super) async fn reply(connection: &Connection, request: IntegrationPluginSend) -> Result<Outcome, Outcome> {
-    let (api_url, _) = project(connection).ok_or(Outcome::Failed)?;
+    let (base, project) = project(connection).ok_or(Outcome::Failed)?;
     let number = request.reply_ref.as_deref().and_then(positive_number).ok_or(Outcome::Failed)?;
     let token = access_token(connection).ok_or(Outcome::Failed)?;
     let body =
         serde_json::to_vec(&json!({"body": escape_quick_actions(&request.text)})).map_err(|_| Outcome::Failed)?;
-    let url = format!("{api_url}/merge_requests/{number}/notes");
+    let url = format!("{}/merge_requests/{number}/notes", api_url(&base, project));
     let response = connection.api.gitlab(&url, token, Some(body)).await.map_err(|error| match error {
         TransportError::Connect => retry_after(None),
         TransportError::Other => Outcome::Uncertain,
@@ -810,7 +927,11 @@ pub(super) async fn reply(connection: &Connection, request: IntegrationPluginSen
             return data["id"].as_u64().filter(|id| *id > 0).map(|id| sent(id.to_string())).ok_or(Outcome::Uncertain)
         }
         StatusCode::UNAUTHORIZED => Outcome::Unauthorized,
-        StatusCode::FORBIDDEN if data["error"] == "insufficient_scope" => Outcome::Unauthorized,
+        StatusCode::FORBIDDEN
+            if matches!(data["error"].as_str(), Some("insufficient_scope" | "insufficient_granular_scope")) =>
+        {
+            Outcome::Unauthorized
+        }
         StatusCode::TOO_MANY_REQUESTS => retry_after(Some(retry_seconds(&response.headers))),
         status if status.is_redirection() || status.is_client_error() => Outcome::Failed,
         _ => Outcome::Uncertain,

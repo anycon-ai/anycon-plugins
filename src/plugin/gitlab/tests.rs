@@ -113,6 +113,17 @@ async fn poll(connection: &mut Connection, cursor: Option<&str>) -> IntegrationP
     connection.poll(IntegrationPluginPoll { cursor: cursor.map(str::to_owned) }).await.unwrap()
 }
 
+/// 取完这一轮的所有批次。
+async fn poll_round(connection: &mut Connection, cursor: &str) -> IntegrationPluginPollResult {
+    let mut result = poll(connection, Some(cursor)).await;
+    while position(result.cursor.as_deref().unwrap()).1 != NOW {
+        let next = poll(connection, result.cursor.as_deref()).await;
+        result.events.extend(next.events);
+        result.cursor = next.cursor;
+    }
+    result
+}
+
 fn paths(requests: &RecordedRequests) -> Vec<String> {
     requests
         .lock()
@@ -363,7 +374,7 @@ async fn pages_follow_the_header_and_stop_after_an_old_record() {
         raw(200, &[("date", &date(NOW)), ("x-next-page", "")], "[]"),
         more(json!([{"id":9, "updated_at":utc(NOW - 20_000)}]), 2),
     ]);
-    let result = poll(&mut connection, Some(&recent())).await;
+    let result = poll_round(&mut connection, &recent()).await;
     assert_eq!(result.events.len(), 3);
     let paths = paths(&requests);
     assert_eq!(paths.len(), 5, "{paths:?}");
@@ -933,6 +944,7 @@ fn quick_actions_are_escaped_line_by_line() {
         ("text\r\n/merge\r\nmore", "text\n\\/merge\nmore"),
         ("/mer\rge", "\\/merge"),
         ("\r/merge", "\\/merge"),
+        ("/loc\u{212a}", "\\/loc\u{212a}"),
         ("/usr/bin/env", "/usr/bin/env"),
         ("/merge.", "/merge."),
         ("/merge2", "/merge2"),
@@ -962,6 +974,8 @@ async fn each_reply_status_has_one_outcome() {
     assert!(matches!(send(status(202, "")).await, Outcome::Uncertain));
     assert!(matches!(send(status(401, "")).await, Outcome::Unauthorized));
     assert!(matches!(send(status(403, r#"{"error":"insufficient_scope"}"#)).await, Outcome::Unauthorized));
+    let granular = status(403, r#"{"error":"insufficient_granular_scope"}"#);
+    assert!(matches!(send(granular).await, Outcome::Unauthorized));
     for code in [301, 302, 400, 403, 404, 409, 422] {
         let response = status(code, r#"{"message":"403 Forbidden"}"#);
         assert!(matches!(send(response).await, Outcome::Failed), "{code}");
@@ -983,7 +997,7 @@ async fn hidden_pipelines_leave_merge_requests_and_comments_working() {
     for status in [403, 404] {
         let (mut connection, requests) =
             mock([ok(json!([mr("opened", 1, NOW - 10)])), ok(json!([note(1, "/anycon task")])), raw(status, &[], "")]);
-        let result = poll(&mut connection, Some(&recent())).await;
+        let result = poll_round(&mut connection, &recent()).await;
         assert_eq!(result.events.len(), 2, "{status}");
         assert_eq!(position(result.cursor.as_deref().unwrap()), (NOW - 10_000, NOW));
         assert_eq!(requests.lock().unwrap().len(), 3);
@@ -1019,9 +1033,9 @@ async fn a_malformed_record_is_skipped_alone() {
         ok(json!([{"updated_at":utc(NOW - 10)}, null, listed(4, NOW - 10)])),
         detail("main", Some(NOW - 50)),
     ]);
-    let result = poll(&mut connection, Some(&recent())).await;
+    let result = poll_round(&mut connection, &recent()).await;
     let kept: Vec<_> = ids(&result).into_iter().map(|id| id.rsplit_once(':').unwrap().0.to_owned()).collect();
-    assert_eq!(kept, ["pipeline:4", "note", "mr:2:opened"]);
+    assert_eq!(kept, ["pipeline:4", "mr:2:opened", "note"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1034,4 +1048,51 @@ async fn a_next_page_that_does_not_advance_is_not_followed() {
         assert_eq!(paths.len(), 5);
         assert!(paths.iter().skip(1).all(|p| p.ends_with("&page=2")), "{paths:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn signals_go_first_and_a_batch_holds_one_kind() {
+    let comments: Vec<_> = [(1, NOW - 50), (2, NOW - 30)]
+        .map(|(id, time)| with(note(id, "/anycon task"), "/created_at", json!(utc(time))))
+        .into();
+    let (mut connection, _) = mock([
+        ok(json!([mr("opened", 1, NOW - 10)])),
+        ok(json!(comments)),
+        ok(json!([listed(3, NOW - 10)])),
+        detail("main", Some(NOW - 40)),
+    ]);
+    let kinds = |result: &IntegrationPluginPollResult| {
+        ids(result).into_iter().map(|id| id.rsplit_once(':').unwrap().0.to_owned()).collect::<Vec<_>>()
+    };
+    let cursor = recent();
+    let first = poll(&mut connection, Some(&cursor)).await;
+    assert_eq!(ids(&first).len(), 2);
+    assert_eq!(kinds(&first), ["pipeline:3", "mr:1:opened"]);
+    assert_eq!(position(first.cursor.as_deref().unwrap()), position(&cursor));
+    let second = poll(&mut connection, first.cursor.as_deref()).await;
+    assert_eq!(ids(&second), ["note:1", "note:2"]);
+    assert_eq!(position(second.cursor.as_deref().unwrap()).1, NOW);
+}
+
+#[tokio::test]
+async fn senders_and_commands_are_checked_only_for_polling() {
+    let check = |capabilities: &[Capability], key: &str, value: &str| {
+        let config = [CONFIG[0], CONFIG[1], (key, value)];
+        open_with(capabilities, &config, TOKEN).is_ok()
+    };
+    for value in ["45", "45,67", " 45 , 67 "] {
+        assert!(check(&BOTH, "allowed_senders", value), "{value}");
+    }
+    for value in ["45，67", "alice", "@alice", "45,", ",45", "45,,67", "45 67", "0", "045", "-1", "  "] {
+        assert!(!check(&BOTH, "allowed_senders", value), "{value}");
+        assert!(check(&[Capability::ReplyText], "allowed_senders", value), "{value}");
+    }
+    for value in QUICK_ACTIONS {
+        assert!(!check(&BOTH, "command", value), "{value}");
+        assert!(check(&[Capability::ReplyText], "command", value), "{value}");
+    }
+    for value in ["todo", "cc", "wip", "merge", "lock"] {
+        assert!(QUICK_ACTIONS.contains(&value), "{value}");
+    }
+    assert!(!QUICK_ACTIONS.contains(&"anycon"));
 }
