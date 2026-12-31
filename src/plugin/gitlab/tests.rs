@@ -781,7 +781,7 @@ fn unreadable() -> Vec<fn() -> FakeResponse> {
         || raw(503, &[], SECRET),
         || raw(200, &[("date", &date(NOW))], SECRET),
         || raw(200, &[("date", &date(NOW))], r#"{"message":"not a list"}"#),
-        || raw(200, &[("date", &date(NOW))], r#"[1,"two",{"target_iid":"x"}]"#),
+        || ok(json!(vec![json!({"target_iid":"x"}); 10])),
         || raw(200, &[("date", &date(NOW)), ("x-next-page", "next")], "[]"),
         || more(json!([]), 1),
         || FakeResponse::Refused,
@@ -1036,6 +1036,18 @@ async fn a_malformed_record_is_skipped_alone() {
     let result = poll_round(&mut connection, &recent()).await;
     let kept: Vec<_> = ids(&result).into_iter().map(|id| id.rsplit_once(':').unwrap().0.to_owned()).collect();
     assert_eq!(kept, ["pipeline:4", "mr:2:opened", "note"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_few_malformed_records_alone_on_a_page_do_not_hold_the_cursor() {
+    for count in [1, 9] {
+        let bad = vec![with(note(1, "/anycon a"), "/note/author", json!({})); count];
+        let (mut connection, requests) = mock([empty(), ok(json!(bad)), empty()]);
+        let result = poll(&mut connection, Some(&recent())).await;
+        assert!(result.events.is_empty());
+        assert_eq!(position(result.cursor.as_deref().unwrap()), (NOW - 10_000, NOW), "{count}");
+        assert_eq!(requests.lock().unwrap().len(), 3);
+    }
 }
 
 #[tokio::test(start_paused = true)]

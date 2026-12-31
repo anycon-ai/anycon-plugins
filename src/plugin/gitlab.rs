@@ -485,11 +485,15 @@ fn decode<T: DeserializeOwned>(response: &RawResponse) -> Result<T, Stop> {
     serde_json::from_slice(&response.body).map_err(|_| Stop::Transient)
 }
 
-/// 逐条转换列表里的记录。一条格式异常只跳过它自己，整页都转换不了算读不到。
+/// 整页都转换不了、且至少有这么多条时，才认为是 GitLab 的格式变了。条数少时可能只是那几条异常，
+/// 按读不到处理会让游标停住，下次仍读到它们，连接从此卡住。缩到每页 1 条时也是如此。
+const BROKEN_PAGE: usize = 10;
+
+/// 逐条转换列表里的记录。一条格式异常只跳过它自己。
 fn records<T: DeserializeOwned>(items: Vec<Value>) -> Result<Vec<T>, Stop> {
     let count = items.len();
     let records: Vec<T> = items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect();
-    if count > 0 && records.is_empty() {
+    if count >= BROKEN_PAGE && records.is_empty() {
         return Err(Stop::Transient);
     }
     Ok(records)
