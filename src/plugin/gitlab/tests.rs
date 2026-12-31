@@ -783,3 +783,60 @@ async fn each_reply_status_has_one_outcome() {
     assert_eq!(began.elapsed(), Duration::from_secs(8));
     assert!(matches!(send(FakeResponse::Refused).await, Outcome::Retry { retry_after_ms: Some(5000) }));
 }
+
+#[tokio::test(start_paused = true)]
+async fn hidden_pipelines_leave_merge_requests_and_comments_working() {
+    for status in [403, 404] {
+        let (mut connection, requests) =
+            mock([ok(json!([mr("opened", 1, NOW - 10)])), ok(json!([note(1, "/anycon task")])), raw(status, &[], "")]);
+        let result = poll(&mut connection, Some(&recent())).await;
+        assert_eq!(result.events.len(), 2, "{status}");
+        assert_eq!(position(result.cursor.as_deref().unwrap()), (NOW - 10_000, NOW));
+        assert_eq!(requests.lock().unwrap().len(), 3);
+
+        let (mut connection, _) = mock([
+            empty(),
+            empty(),
+            ok(json!([listed(1, NOW - 10), listed(2, NOW - 10)])),
+            raw(status, &[], ""),
+            detail("main", Some(NOW - 50)),
+        ]);
+        let result = poll(&mut connection, Some(&recent())).await;
+        assert_eq!(ids(&result), [format!("pipeline:2:{}", (NOW - 50) * 1000)]);
+    }
+    // 其他列表的 403 仍然是失败。
+    for responses in [vec![raw(403, &[], "")], vec![empty(), raw(403, &[], "")]] {
+        let (mut connection, _) = mock(responses);
+        assert!(connection.poll(IntegrationPluginPoll { cursor: Some(recent()) }).await.is_err());
+    }
+    let (mut connection, _) = mock([empty(), empty(), raw(401, &[], "")]);
+    assert!(connection.poll(IntegrationPluginPoll { cursor: Some(recent()) }).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_malformed_record_is_skipped_alone() {
+    let (mut connection, _) = mock([
+        ok(json!([with(mr("opened", 1, NOW - 10), "/target_iid", json!("one")), "text", mr("opened", 2, NOW - 10)])),
+        ok(json!([
+            with(note(1, "/anycon a"), "/note/author", json!({})),
+            with(note(2, "/anycon b"), "/note/author/id", json!("45")),
+            note(3, "/anycon c"),
+        ])),
+        ok(json!([{"updated_at":utc(NOW - 10)}, null, listed(4, NOW - 10)])),
+        detail("main", Some(NOW - 50)),
+    ]);
+    let result = poll(&mut connection, Some(&recent())).await;
+    let kept: Vec<_> = ids(&result).into_iter().map(|id| id.rsplit_once(':').unwrap().0.to_owned()).collect();
+    assert_eq!(kept, ["pipeline:4", "note", "mr:2:opened"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_next_page_that_does_not_advance_is_a_failure() {
+    for (first, second) in [(1, None), (2, Some(2)), (2, Some(1)), (0, None)] {
+        let responses = std::iter::once(more(json!([]), first)).chain(second.map(|next| more(json!([]), next)));
+        let expected = 1 + usize::from(second.is_some());
+        let (mut connection, requests) = mock(responses);
+        assert!(connection.poll(IntegrationPluginPoll { cursor: Some(recent()) }).await.is_err());
+        assert_eq!(requests.lock().unwrap().len(), expected, "{first} {second:?}");
+    }
+}

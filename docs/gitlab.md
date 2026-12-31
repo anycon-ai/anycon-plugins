@@ -56,6 +56,8 @@ anycon integration rule pipeline.failed send --source "$GL_ID" \
 | `pipeline.failed` | 流水线失败。重跑后又失败会再提醒一次 | `project_id`、`pipeline_id`、`ref`、`number` |
 | `merge_request_comment.created` | 允许的用户新发了 `/anycon …` 评论，代码行上的评论也算 | `project_id`、`number`、`comment_id` |
 
+项目关掉了 CI/CD，或令牌看不到流水线时，只收 MR 和评论。
+
 - `number` 是 MR 的编号，也就是 `!12` 里的 12。MR 流水线也带 `number`，分支流水线没有。
 - `ref` 是流水线所在的分支或标签。MR 流水线的 `ref` 形如 `refs/merge-requests/12/head`。
 - 字段只用来筛选和在 Anycon 里核对来源。自动发出的提醒只有你写的别名和事件名，不含 MR 标题、分支名或评论。

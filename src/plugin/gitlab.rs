@@ -343,12 +343,26 @@ fn decode<T: DeserializeOwned>(response: &RawResponse) -> Result<T, Stop> {
     serde_json::from_slice(&response.body).map_err(|_| Stop::Failed)
 }
 
+/// 逐条转换列表里的记录。一条格式异常只跳过它自己，整个响应不是数组才算失败。
+fn records<T: DeserializeOwned>(response: &RawResponse) -> Result<impl Iterator<Item = T>, Stop> {
+    Ok(decode::<Vec<Value>>(response)?.into_iter().filter_map(|item| serde_json::from_value(item).ok()))
+}
+
+/// 项目关掉了 CI/CD，或令牌的角色看不到流水线。
+fn hidden(status: StatusCode) -> bool {
+    matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+}
+
 /// 下一页的页码。只看 `x-next-page`，一页条数少不代表读完了。
 fn next_page(headers: &HeaderMap, current: u32) -> Result<Option<u32>, Stop> {
     let Some(value) = headers.get("x-next-page").filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
     let next = value.to_str().ok().and_then(|v| v.parse::<u32>().ok()).ok_or(Stop::Failed)?;
+    // 页码不往前走会原地循环。
+    if next <= current {
+        return Err(Stop::Failed);
+    }
     Ok((current < PAGE_LIMIT).then_some(next))
 }
 
@@ -570,11 +584,7 @@ impl State {
                         return Err(Stop::Later);
                     }
                     let response = get(api, source, &format!("/pipelines/{id}")).await?;
-                    let detail = if response.status == StatusCode::NOT_FOUND {
-                        None
-                    } else {
-                        Some(decode::<Detail>(&response)?)
-                    };
+                    let detail = if hidden(response.status) { None } else { Some(decode::<Detail>(&response)?) };
                     self.details.insert(key.clone(), detail);
                 }
                 let from = round.window.map_or(0, |w| w.from);
@@ -607,6 +617,12 @@ impl State {
             }
         };
         let response = get(api, source, &format!("{path}&per_page=100&page={page}")).await?;
+        // 看不到流水线时只收 MR 和评论，这一轮照常结束。
+        if round.step == Step::Pipelines && hidden(response.status) {
+            round.pipelines.clear();
+            round.next_step(Step::Details);
+            return Ok(());
+        }
         if response.status != StatusCode::OK {
             return Err(Stop::Failed);
         }
@@ -627,7 +643,7 @@ impl State {
         let from_ms = window.from.saturating_mul(1000);
         let mut older = false;
         if round.step == Step::Pipelines {
-            for item in decode::<Vec<Pipeline>>(&response)? {
+            for item in records::<Pipeline>(&response)? {
                 let Some(updated) = millis(item.updated_at.as_deref()) else { continue };
                 if updated < from_ms {
                     older = true;
@@ -636,7 +652,7 @@ impl State {
                 }
             }
         } else {
-            for record in decode::<Vec<Record>>(&response)? {
+            for record in records::<Record>(&response)? {
                 let Some(at) = millis(record.created_at.as_deref()) else { continue };
                 if at < from_ms {
                     older = true;
