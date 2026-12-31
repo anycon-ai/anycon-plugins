@@ -7,7 +7,7 @@ A plugin connects one Anycon node to a chat or code hosting platform. It runs on
 | Plugin | Receives | Sends |
 |---|---|---|
 | `github` | Pull requests, reviews, workflow runs and `/todo` comments, by webhook | Replies to an issue or pull request |
-| [`gitlab`](docs/gitlab.md) | Merge requests, failed pipelines and `/todo` comments, by polling. No public endpoint needed | Replies to a merge request |
+| [`gitlab`](docs/gitlab.md) | Merge requests, failed pipelines and `/anycon` comments, by polling. No public endpoint needed | Replies to a merge request |
 | `feishu-app` | `/todo` messages that mention the bot, by webhook | Messages and replies in one chat |
 | `feishu-custom` | Nothing | Messages to one group |
 | `telegram` | `/todo` messages, by webhook | Messages and replies in one chat |

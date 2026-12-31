@@ -7,7 +7,7 @@
 | 插件 | 收什么 | 发什么 |
 |---|---|---|
 | `github` | 拉取请求、评审、工作流和 `/todo` 评论，用 Webhook | 回复 Issue 或拉取请求 |
-| [`gitlab`](docs/gitlab.md) | MR、失败的流水线和 `/todo` 评论，用轮询，不需要公网入口 | 回复 MR |
+| [`gitlab`](docs/gitlab.md) | MR、失败的流水线和 `/anycon` 评论，用轮询，不需要公网入口 | 回复 MR |
 | `feishu-app` | 提到机器人的 `/todo` 消息，用 Webhook | 在一个聊天里发消息和回复 |
 | `feishu-custom` | 不收 | 发消息到一个群 |
 | `telegram` | `/todo` 消息，用 Webhook | 在一个聊天里发消息和回复 |
