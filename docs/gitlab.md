@@ -71,6 +71,23 @@ anycon integration rule pipeline.failed send --source "$GL_ID" \
 - **连不上或令牌失效时，连接显示失败。** 节点会自动重试，间隔逐渐拉长到约一分钟。换令牌用 `anycon integration configure gitlab --id <连接 ID> …` 重新配置。
 - **证书要由公网受信任的机构签发。** 暂不支持自签名证书和公司内部的 CA。
 
+### 连接显示失败怎么查
+
+Anycon 不显示具体原因。把令牌存进一个只有自己能读的文件，在节点上直接问一次 GitLab：
+
+```sh
+curl -i -H "PRIVATE-TOKEN: $(cat token.txt)" https://gitlab.example.com/api/v4/projects/123
+```
+
+| 结果 | 原因 |
+|---|---|
+| 200 和项目信息 | 地址、令牌和项目 ID 都对，等下一次重试 |
+| 401 | 令牌写错、过期或被撤销 |
+| 403 | 令牌缺少 `read_api` 或 `api` 权限 |
+| 404 | 项目 ID 不对，或令牌看不到这个项目 |
+| 跳转（301、302） | 地址不对，换成跳转后的地址 |
+| 证书错误或连不上 | 证书不受信任，或节点访问不到这个地址 |
+
 ## 给维护者的细节
 
 - 每一轮最多三个列表请求：`/projects/:id/events?target_type=merge_request`、`/projects/:id/events?action=commented`、`/projects/:id/pipelines?status=failed`。每条失败的流水线再读一次详情取 `finished_at`，列表里没有这个字段。
