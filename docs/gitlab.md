@@ -1,0 +1,75 @@
+# GitLab 插件
+
+节点定时读取 GitLab 的接口，收 MR 动态、失败的流水线和 MR 评论里的 `/todo`。不需要公网入口，也不用在 GitLab 上建 Webhook。自建和内网的 GitLab，只要节点能访问就能用。
+
+## 设置
+
+1. 准备一个访问令牌。项目访问令牌、群组访问令牌和个人访问令牌都可以，要能看到项目的 MR 和流水线。
+   - 只收消息：权限选 `read_api`。
+   - 还要回复 MR：权限选 `api`。回复会以令牌所属的用户发出，项目访问令牌对应一个机器人用户，不会和你本人混在一起。
+2. 找到项目的数字 ID，在项目主页的菜单里可以复制。
+3. 构建、安装并配置，按提示输入 `access_token`。只收消息时去掉 `reply.text`。
+
+```sh
+anycon-plugins package gitlab target/gitlab-plugin
+anycon plugin install target/gitlab-plugin
+anycon integration configure gitlab --label "前端仓库" \
+  --capability receive.poll --capability reply.text \
+  --field base_url=https://gitlab.example.com --field project_id=123 \
+  --field allowed_senders=45,67
+anycon integration status
+```
+
+4. 加规则。新连接没有规则，什么都不会发生。
+
+```sh
+GL_ID='GitLab 连接 ID'
+CHAT_ID='飞书或 Telegram 连接 ID'
+# MR 里的 /todo 进入待处理
+anycon integration rule merge_request_comment.created inbox --source "$GL_ID"
+# main 上的流水线失败时提醒
+anycon integration rule pipeline.failed send --source "$GL_ID" \
+  --filter ref=main --target-connection "$CHAT_ID" --source-label "前端主干流水线失败"
+```
+
+| 设置 | 必填 | 说明 |
+|---|---|---|
+| `base_url` | 是 | GitLab 的地址，可以带子路径，例如 `https://example.com/gitlab`。必须是 `https://`，只有本机回环地址可以用 `http://` |
+| `project_id` | 是 | 项目的数字 ID。一个连接对应一个项目 |
+| `allowed_senders` | 收 `/todo` 时要填 | 允许发任务的 GitLab 用户数字 ID，用逗号分隔 |
+| `command` | 否 | 评论指令，缺省 `todo` |
+| `poll_interval` | 否 | 每隔多少秒读一次，5 到 3600，缺省 30 |
+
+## 事件
+
+| 事件 | 什么时候 | 可以筛选的字段 |
+|---|---|---|
+| `merge_request.opened` | MR 打开。重新打开也算，GitLab 的接口不区分这两种 | `project_id`、`number` |
+| `merge_request.merged` | MR 合并 | `project_id`、`number` |
+| `merge_request.closed` | MR 没有合并就关闭 | `project_id`、`number` |
+| `merge_request.approved` | 有人批准 MR | `project_id`、`number` |
+| `pipeline.failed` | 流水线失败。重跑后又失败会再提醒一次 | `project_id`、`pipeline_id`、`ref`、`number` |
+| `merge_request_comment.created` | 允许的用户新发了 `/todo …` 评论，代码行上的评论也算 | `project_id`、`number`、`comment_id` |
+
+- `number` 是 MR 的编号，也就是 `!12` 里的 12。MR 流水线也带 `number`，分支流水线没有。
+- `ref` 是流水线所在的分支或标签。MR 流水线的 `ref` 形如 `refs/merge-requests/12/head`。
+- 字段只用来筛选和在 Anycon 里核对来源。自动发出的提醒只有你写的别名和事件名，不含 MR 标题、分支名或评论。
+
+## 会怎样工作
+
+- **只收配置之后的事。** 第一次只记下当前时间，不补以前的事件。
+- **关机不会漏。** 开机后从上次的位置接着取，最多补最近 7 天。
+- **回复是一条普通评论。** 发在原 MR 下，能看到 MR 的人都能看到。以 `/` 开头的行会加上反斜杠，免得被 GitLab 当成快捷命令执行，例如 `/merge`。
+- **内部评论可以变成任务，但不能回复**，因为回复会公开。
+- **连不上或令牌失效时，连接显示失败。** 节点会自动重试，间隔逐渐拉长到约一分钟。换令牌用 `anycon integration configure gitlab --id <连接 ID>` 重新配置。
+- **证书要由公网受信任的机构签发。** 暂不支持自签名证书和公司内部的 CA。
+
+## 给维护者的细节
+
+- 每一轮有三个列表请求：`/projects/:id/events?target_type=merge_request`、`/projects/:id/events?action=commented`、`/projects/:id/pipelines?status=failed`。每条失败的流水线再读一次详情取 `finished_at`，列表里没有这个字段。
+- 用 `action=commented` 取评论，不用 `target_type=note`：代码行上的评论类型是 `DiffNote`，后者会漏掉它。
+- 一页的条数可能少于 `per_page`，后面仍有下一页。翻页只看响应头 `x-next-page`。
+- 不依赖事件的 `id`。评论按评论 ID 去重，MR 动态按编号、动作和时间去重，流水线按流水线 ID 和完成时间去重。
+- 时间以 GitLab 服务器为准，取响应头 `Date`。接口返回的时间可能带时区偏移，例如 `+08:00`，要解析后再比较。
+- 每一轮往回多看 2 分钟，防止漏掉提交得晚的记录。重复的由节点去重。
+- 旧流水线的 `updated_at` 可能在完成之后变化。只有 `finished_at` 落在这一轮的范围内才算新的失败。
