@@ -27,7 +27,11 @@ const DAY: i64 = 24 * 60 * 60;
 const OVERLAP: i64 = 120;
 /// 最多补这么久以前的事件。
 const WINDOW: i64 = 7 * DAY;
-const PAGE_LIMIT: u32 = 500;
+const PAGE_SIZE: u32 = 100;
+/// 一个列表一轮最多读这么多条，和页大小无关。
+const LIST_LIMIT: u64 = 50_000;
+/// 暂时读不到时重试这么多次，分别等 2、4、8 秒。
+const RETRIES: u32 = 3;
 /// 一次调用超过这么久就不再发新请求。加上一次读取的时限仍在宿主的 35 秒以内。
 const SLICE: Duration = Duration::from_secs(15);
 const BATCH_EVENTS: usize = 128;
@@ -196,6 +200,9 @@ struct Round {
     after: String,
     step: Step,
     page: u32,
+    per_page: u32,
+    /// 下一次调用先确认 GitLab 是否正常，再决定要不要跳过当前这条详情。
+    probe: bool,
     events: Vec<(i64, IntegrationEvent)>,
     /// 要看详情的流水线：ID 和 `updated_at`。
     pipelines: Vec<(u64, String)>,
@@ -210,6 +217,8 @@ impl Round {
             after: after_date(cursor.at.saturating_sub(OVERLAP).max(cursor.start)),
             step: Step::MergeRequests,
             page: 1,
+            per_page: PAGE_SIZE,
+            probe: false,
             events: Vec::new(),
             pipelines: Vec::new(),
             detail: 0,
@@ -219,6 +228,7 @@ impl Round {
     fn next_step(&mut self, step: Step) {
         self.step = step;
         self.page = 1;
+        self.per_page = PAGE_SIZE;
     }
 }
 
@@ -242,8 +252,10 @@ pub(super) struct State {
     ready: Option<Ready>,
     round: Option<Round>,
     next_read: Option<Instant>,
-    /// GitLab 限流的截止时间，换游标也要遵守。
-    limited_until: Option<Instant>,
+    /// 限流或重试要等到的时间，换游标也要遵守。
+    paused_until: Option<Instant>,
+    /// 连续读不到的次数。
+    failures: u32,
     /// 流水线详情，`None` 表示已经不存在。
     details: HashMap<(u64, String), Option<Detail>>,
 }
@@ -252,7 +264,12 @@ enum Stop {
     /// 本次调用的时间用完，下次接着读。
     Later,
     Limited(Duration),
-    Failed,
+    /// GitLab 拒绝了请求，重试结果不变。
+    Refused,
+    /// 暂时读不到。
+    Transient,
+    /// 请求超时、正文超限或连接中断，列表换小页可能读得到。
+    Interrupted,
 }
 
 #[derive(Deserialize)]
@@ -326,26 +343,41 @@ fn retry_seconds(headers: &HeaderMap) -> u64 {
         .clamp(1, 3600)
 }
 
-/// 读一次。429 之外的失败不区分原因。
+/// 读一次。状态码除 429 外由调用方判断。
 async fn get(api: &Api, source: &Source, path: &str) -> Result<RawResponse, Stop> {
     let url = format!("{}{path}", source.api_url);
-    let response = api.gitlab(&url, &source.token, None).await.map_err(|_| Stop::Failed)?;
+    let response = api.gitlab(&url, &source.token, None).await.map_err(|error| match error {
+        TransportError::Connect => Stop::Transient,
+        TransportError::Other => Stop::Interrupted,
+    })?;
     if response.status == StatusCode::TOO_MANY_REQUESTS {
         return Err(Stop::Limited(Duration::from_secs(retry_seconds(&response.headers))));
     }
     Ok(response)
 }
 
-fn decode<T: DeserializeOwned>(response: &RawResponse) -> Result<T, Stop> {
-    if response.status != StatusCode::OK {
-        return Err(Stop::Failed);
+/// 基线和列表的响应能不能用。
+fn check(status: StatusCode) -> Result<(), Stop> {
+    match status {
+        StatusCode::OK => Ok(()),
+        StatusCode::REQUEST_TIMEOUT => Err(Stop::Transient),
+        status if status.is_redirection() || status.is_client_error() => Err(Stop::Refused),
+        _ => Err(Stop::Transient),
     }
-    serde_json::from_slice(&response.body).map_err(|_| Stop::Failed)
 }
 
-/// 逐条转换列表里的记录。一条格式异常只跳过它自己，整个响应不是数组才算失败。
-fn records<T: DeserializeOwned>(response: &RawResponse) -> Result<impl Iterator<Item = T>, Stop> {
-    Ok(decode::<Vec<Value>>(response)?.into_iter().filter_map(|item| serde_json::from_value(item).ok()))
+fn decode<T: DeserializeOwned>(response: &RawResponse) -> Result<T, Stop> {
+    serde_json::from_slice(&response.body).map_err(|_| Stop::Transient)
+}
+
+/// 逐条转换列表里的记录。一条格式异常只跳过它自己，整页都转换不了算读不到。
+fn records<T: DeserializeOwned>(items: Vec<Value>) -> Result<Vec<T>, Stop> {
+    let count = items.len();
+    let records: Vec<T> = items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect();
+    if count > 0 && records.is_empty() {
+        return Err(Stop::Transient);
+    }
+    Ok(records)
 }
 
 /// 项目关掉了 CI/CD，或令牌的角色看不到流水线。
@@ -353,17 +385,14 @@ fn hidden(status: StatusCode) -> bool {
     matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
 }
 
-/// 下一页的页码。只看 `x-next-page`，一页条数少不代表读完了。
+/// 响应头里的下一页页码。
 fn next_page(headers: &HeaderMap, current: u32) -> Result<Option<u32>, Stop> {
     let Some(value) = headers.get("x-next-page").filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let next = value.to_str().ok().and_then(|v| v.parse::<u32>().ok()).ok_or(Stop::Failed)?;
     // 页码不往前走会原地循环。
-    if next <= current {
-        return Err(Stop::Failed);
-    }
-    Ok((current < PAGE_LIMIT).then_some(next))
+    let next = value.to_str().ok().and_then(|v| v.parse::<u32>().ok()).filter(|next| *next > current);
+    next.map(Some).ok_or(Stop::Transient)
 }
 
 fn event(id: String, name: &str, at_ms: i64, fields: IntegrationFields) -> IntegrationEvent {
@@ -466,6 +495,7 @@ impl State {
             self.ready = None;
             self.round = None;
             self.next_read = None;
+            self.failures = 0;
             self.expected = cursor.clone();
         }
         let position = cursor.as_deref().and_then(Cursor::parse);
@@ -476,7 +506,7 @@ impl State {
             return Ok(self.batch());
         }
         let waiting = |until: Option<Instant>| until.is_some_and(|until| called < until);
-        if waiting(self.next_read) || waiting(self.limited_until) {
+        if waiting(self.next_read) || waiting(self.paused_until) {
             return Ok(nothing());
         }
         let result = match position {
@@ -487,22 +517,39 @@ impl State {
             Ok(result) => Ok(result),
             Err(Stop::Later) => Ok(nothing()),
             Err(Stop::Limited(wait)) => {
-                self.limited_until = Some(Instant::now() + wait);
+                self.paused_until = Some(Instant::now() + wait);
                 Ok(nothing())
             }
-            Err(Stop::Failed) => {
-                self.round = None;
-                Err(PollFailed)
+            Err(Stop::Refused) => Err(self.give_up()),
+            Err(Stop::Transient | Stop::Interrupted) => {
+                self.failures += 1;
+                if self.failures <= RETRIES {
+                    self.paused_until = Some(Instant::now() + Duration::from_secs(1 << self.failures));
+                    return Ok(nothing());
+                }
+                // GitLab 整个不可用时每条详情都会失败，不能直接跳过。
+                match self.round.as_mut().filter(|round| round.step == Step::Details) {
+                    Some(round) => {
+                        round.probe = true;
+                        Ok(nothing())
+                    }
+                    None => Err(self.give_up()),
+                }
             }
         }
+    }
+
+    fn give_up(&mut self) -> PollFailed {
+        self.round = None;
+        self.failures = 0;
+        PollFailed
     }
 
     /// 第一次轮询只记下服务器时间，不补以前的事件。
     async fn baseline(&mut self, api: &Api, source: &Source) -> Result<IntegrationPluginPollResult, Stop> {
         let response = get(api, source, "").await?;
-        if response.status != StatusCode::OK {
-            return Err(Stop::Failed);
-        }
+        check(response.status)?;
+        self.failures = 0;
         let now = server_time(&response.headers);
         self.next_read = Some(Instant::now() + source.interval);
         Ok(IntegrationPluginPollResult { events: Vec::new(), cursor: Some(self.new_cursor(now, now)) })
@@ -554,7 +601,7 @@ impl State {
             return Err(stop);
         }
         let Some(window) = round.window else {
-            return Err(Stop::Failed);
+            return Err(Stop::Transient);
         };
         let seen: HashSet<_> = round.pipelines.into_iter().collect();
         self.details.retain(|key, _| seen.contains(key));
@@ -579,12 +626,23 @@ impl State {
                     return Ok(());
                 };
                 let key = (id, updated_at);
+                if round.probe {
+                    self.probe(api, source).await?;
+                    round.probe = false;
+                    self.details.insert(key.clone(), None);
+                }
                 if !self.details.contains_key(&key) {
                     if called.elapsed() >= SLICE {
                         return Err(Stop::Later);
                     }
                     let response = get(api, source, &format!("/pipelines/{id}")).await?;
-                    let detail = if hidden(response.status) { None } else { Some(decode::<Detail>(&response)?) };
+                    let detail = match response.status {
+                        status if hidden(status) => None,
+                        StatusCode::UNAUTHORIZED => return Err(Stop::Refused),
+                        StatusCode::OK => Some(decode::<Detail>(&response)?),
+                        _ => return Err(Stop::Transient),
+                    };
+                    self.failures = 0;
                     self.details.insert(key.clone(), detail);
                 }
                 let from = round.window.map_or(0, |w| w.from);
@@ -598,12 +656,25 @@ impl State {
                 return Err(Stop::Later);
             }
             self.page(api, source, round).await?;
+            self.failures = 0;
+        }
+    }
+
+    /// 详情一直读不到时先看项目接口：正常说明只是那一条坏了。
+    async fn probe(&mut self, api: &Api, source: &Source) -> Result<(), Stop> {
+        match get(api, source, "").await {
+            Ok(response) if response.status == StatusCode::OK => {
+                self.failures = 0;
+                Ok(())
+            }
+            Err(Stop::Limited(wait)) => Err(Stop::Limited(wait)),
+            _ => Err(Stop::Refused),
         }
     }
 
     /// 读一页列表。列表从新到旧，处理完整页后再决定是否翻页。
     async fn page(&mut self, api: &Api, source: &Source, round: &mut Round) -> Result<(), Stop> {
-        let page = round.page;
+        let (page, per_page) = (round.page, round.per_page);
         let path = match round.step {
             Step::MergeRequests => format!("/events?target_type=merge_request&after={}", round.after),
             Step::Comments => {
@@ -612,19 +683,34 @@ impl State {
             }
             Step::Pipelines | Step::Details => {
                 let from = round.window.map_or(0, |w| w.from);
-                let since = DateTime::from_timestamp(from, 0).ok_or(Stop::Failed)?.format("%Y-%m-%dT%H:%M:%SZ");
+                let since = DateTime::from_timestamp(from, 0).ok_or(Stop::Refused)?.format("%Y-%m-%dT%H:%M:%SZ");
                 format!("/pipelines?status=failed&order_by=updated_at&sort=desc&updated_after={since}")
             }
         };
-        let response = get(api, source, &format!("{path}&per_page=100&page={page}")).await?;
+        let response = match get(api, source, &format!("{path}&per_page={per_page}&page={page}")).await {
+            Err(Stop::Interrupted) if per_page > 1 => {
+                // 缩小页，读取位置不变。
+                round.per_page = per_page / 10;
+                round.page = (page - 1) * 10 + 1;
+                return Err(Stop::Interrupted);
+            }
+            response => response?,
+        };
         // 看不到流水线时只收 MR 和评论，这一轮照常结束。
         if round.step == Step::Pipelines && hidden(response.status) {
             round.pipelines.clear();
             round.next_step(Step::Details);
             return Ok(());
         }
-        if response.status != StatusCode::OK {
-            return Err(Stop::Failed);
+        check(response.status)?;
+        let items: Vec<Value> = decode(&response)?;
+        let count = items.len();
+        let next = next_page(&response.headers, page)?;
+        let (mut records_read, mut pipelines_read) = (Vec::new(), Vec::new());
+        if round.step == Step::Pipelines {
+            pipelines_read = records::<Pipeline>(items)?;
+        } else {
+            records_read = records::<Record>(items)?;
         }
         let window = match round.window {
             Some(window) => window,
@@ -642,33 +728,37 @@ impl State {
         };
         let from_ms = window.from.saturating_mul(1000);
         let mut older = false;
-        if round.step == Step::Pipelines {
-            for item in records::<Pipeline>(&response)? {
-                let Some(updated) = millis(item.updated_at.as_deref()) else { continue };
-                if updated < from_ms {
-                    older = true;
-                } else if !round.pipelines.iter().any(|(id, _)| *id == item.id) {
-                    round.pipelines.push((item.id, item.updated_at.unwrap_or_default()));
-                }
-            }
-        } else {
-            for record in records::<Record>(&response)? {
-                let Some(at) = millis(record.created_at.as_deref()) else { continue };
-                if at < from_ms {
-                    older = true;
-                    continue;
-                }
-                let event = if round.step == Step::MergeRequests {
-                    merge_request(source, &record, at)
-                } else {
-                    comment(source, record, at)
-                };
-                round.events.extend(event.map(|event| (at, event)));
+        for item in pipelines_read {
+            let Some(updated) = millis(item.updated_at.as_deref()) else { continue };
+            if updated < from_ms {
+                older = true;
+            } else {
+                round.pipelines.push((item.id, item.updated_at.unwrap_or_default()));
             }
         }
-        match next_page(&response.headers, page)? {
-            Some(next) if !older => round.page = next,
-            _ => round.next_step(match round.step {
+        for record in records_read {
+            let Some(at) = millis(record.created_at.as_deref()) else { continue };
+            if at < from_ms {
+                older = true;
+                continue;
+            }
+            let event = if round.step == Step::MergeRequests {
+                merge_request(source, &record, at)
+            } else {
+                comment(source, record, at)
+            };
+            round.events.extend(event.map(|event| (at, event)));
+        }
+        // GitLab 的事件列表到一定深度后不再给下一页，整页是满的就再读一页。
+        let next = next.or_else(|| (count >= per_page as usize).then(|| page + 1)).filter(|_| !older);
+        let position = next.map(|next| (u64::from(next - 1) * u64::from(per_page), next));
+        match position.filter(|(position, _)| *position < LIST_LIMIT) {
+            Some((position, _)) if per_page < PAGE_SIZE && position % u64::from(PAGE_SIZE) == 0 => {
+                round.per_page = PAGE_SIZE;
+                round.page = (position / u64::from(PAGE_SIZE)) as u32 + 1;
+            }
+            Some((_, next)) => round.page = next,
+            None => round.next_step(match round.step {
                 Step::MergeRequests => Step::Comments,
                 Step::Comments => Step::Pipelines,
                 Step::Pipelines | Step::Details => Step::Details,

@@ -316,6 +316,8 @@ mod fake {
     pub(crate) enum FakeResponse {
         Reply(Response),
         Timeout,
+        /// 连上之后连接中断。
+        Dropped,
         /// 原始响应，`delay` 之后返回。
         Raw {
             status: StatusCode,
@@ -367,6 +369,7 @@ mod fake {
                 }
                 FakeResponse::Timeout => std::future::pending().await,
                 FakeResponse::Refused => Err(TransportError::Connect),
+                FakeResponse::Dropped => Err(TransportError::Other),
                 FakeResponse::Reply(_) => panic!("a JSON response was queued for a raw request"),
             }
         }
@@ -559,5 +562,22 @@ mod tests {
         let result = Api::new().gitlab(&format!("http://{address}/x"), "glpat-synthetic", Some(b"{}".to_vec())).await;
         assert!(matches!(result, Err(TransportError::Other)));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn gitlab_reads_a_large_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 300000\r\n\r\n").await.unwrap();
+            socket.write_all(&vec![b'a'; 300_000]).await.unwrap();
+            socket
+        });
+        let response = Api::new().gitlab(&format!("http://{address}/x"), "glpat-synthetic", None).await.unwrap();
+        assert_eq!(response.body.len(), 300_000);
+        drop(server.await.unwrap());
     }
 }

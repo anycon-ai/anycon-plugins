@@ -373,11 +373,93 @@ async fn pages_follow_the_header_and_stop_after_an_old_record() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn one_list_is_limited_to_500_pages() {
+async fn one_list_is_limited_to_50000_records() {
     let responses = (1..=500).map(|page| more(json!([]), page + 1)).chain([empty(), empty()]);
     let (mut connection, requests) = mock(responses);
     assert!(poll(&mut connection, Some(&recent())).await.cursor.is_some());
     assert_eq!(requests.lock().unwrap().len(), 502);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_page_is_the_one_named_by_the_header() {
+    let (mut connection, requests) = mock([more(json!([]), 3), empty(), empty(), empty()]);
+    poll(&mut connection, Some(&recent())).await;
+    assert!(paths(&requests)[1].ends_with("&per_page=100&page=3"));
+}
+
+fn full_page(first: u64) -> Value {
+    json!((first..first + 100).map(|iid| mr("opened", iid, NOW - 30)).collect::<Vec<_>>())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_page_without_a_next_page_header_is_followed() {
+    let (mut connection, requests) = mock([ok(full_page(1)), ok(full_page(101)), empty(), empty(), empty()]);
+    let result = poll(&mut connection, Some(&recent())).await;
+    assert_eq!(result.events.len(), 128);
+    let paths = paths(&requests);
+    assert!(paths[1].contains("merge_request") && paths[1].ends_with("&page=2"), "{paths:?}");
+    assert!(paths[2].contains("merge_request") && paths[2].ends_with("&page=3"), "{paths:?}");
+    assert!(paths[3].contains("commented"));
+
+    // 满页里遇到旧记录就不再读。
+    let mut old = full_page(1);
+    old[99]["created_at"] = json!(utc(NOW - 20_000));
+    let (mut connection, requests) = mock([ok(old), empty(), empty()]);
+    poll(&mut connection, Some(&recent())).await;
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+/// 让时钟走过重试的等待，直到这次调用有结果。
+async fn until_done(connection: &mut Connection, cursor: &str) -> Result<IntegrationPluginPollResult, PollFailed> {
+    loop {
+        advance(Duration::from_secs(8)).await;
+        let result = connection.poll(IntegrationPluginPoll { cursor: Some(cursor.to_owned()) }).await?;
+        if result.cursor.is_some() {
+            return Ok(result);
+        }
+    }
+}
+
+fn sizes(requests: &RecordedRequests) -> Vec<(u32, u32)> {
+    paths(requests)
+        .iter()
+        .filter_map(|path| path.split_once("&per_page=")?.1.split_once("&page="))
+        .map(|(size, page)| (size.parse().unwrap(), page.parse().unwrap()))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_page_is_reread_smaller_and_grows_back() {
+    // 第 2 页读不到：缩成 10 条、再缩成 1 条，读到整百处恢复。
+    let mut responses = vec![more(json!([]), 2), FakeResponse::Dropped, FakeResponse::Timeout];
+    responses.extend((101..=200).map(|page| more(json!([]), page + 1)));
+    responses.extend([empty(), empty(), empty()]);
+    let (mut connection, requests) = mock(responses);
+    until_done(&mut connection, &recent()).await.unwrap();
+    let sizes = sizes(&requests);
+    assert_eq!(&sizes[..4], [(100, 1), (100, 2), (10, 11), (1, 101)], "{sizes:?}");
+    assert_eq!(sizes[4], (1, 102));
+    assert_eq!(sizes[102], (1, 200));
+    assert_eq!(sizes[103], (100, 3));
+
+    // 按 10 条读时到了整百处也恢复。
+    let mut responses = vec![FakeResponse::Dropped];
+    responses.extend((1..=10).map(|page| more(json!([]), page + 1)));
+    responses.extend([empty(), empty(), empty()]);
+    let (mut connection, requests) = mock(responses);
+    until_done(&mut connection, &recent()).await.unwrap();
+    let sizes = self::sizes(&requests);
+    assert_eq!(sizes[1], (10, 1));
+    assert_eq!(sizes[10], (10, 10));
+    assert_eq!(sizes[11], (100, 2));
+    assert_eq!(sizes[12], (100, 1), "the next list starts with full pages");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_failure_does_not_shrink_the_page() {
+    let (mut connection, requests) = mock([FakeResponse::Refused, empty(), empty(), empty()]);
+    until_done(&mut connection, &recent()).await.unwrap();
+    assert_eq!(sizes(&requests)[..2], [(100, 1), (100, 1)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -515,9 +597,10 @@ async fn pipeline_details_are_cached_until_the_pipeline_changes_or_disappears() 
     assert_eq!(paths(&requests).iter().filter(|p| *p == "/pipelines/1").count(), 3);
 }
 
-fn many(count: u64) -> [FakeResponse; 3] {
+/// 一页给出全部条目。满页之后插件会再读一页，所以合并请求列表有两个响应。
+fn many(count: u64) -> [FakeResponse; 4] {
     let items: Vec<_> = (1..=count).rev().map(|i| mr("opened", i, NOW - 100 + (i / 10) as i64)).collect();
-    [ok(json!(items)), empty(), empty()]
+    [ok(json!(items)), empty(), empty(), empty()]
 }
 
 #[tokio::test(start_paused = true)]
@@ -532,11 +615,11 @@ async fn large_rounds_are_split_and_reread_after_an_old_cursor() {
     let second_cursor = second.cursor.clone().unwrap();
     assert_eq!(second.events.len(), 128);
     assert_eq!(position(&second_cursor), position(&start));
-    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(requests.lock().unwrap().len(), 4);
 
     // 第二批没有被节点收下：传回第一批的游标，从那里重新读，不接着发第三批。
     let again = poll(&mut connection, Some(&first_cursor)).await;
-    assert_eq!(requests.lock().unwrap().len(), 6);
+    assert_eq!(requests.lock().unwrap().len(), 8);
     assert_eq!(ids(&again), ids(&first));
     let second_again = poll(&mut connection, again.cursor.as_deref()).await;
     assert_eq!(ids(&second_again), ids(&second));
@@ -652,39 +735,150 @@ async fn a_slow_gitlab_is_read_across_several_calls() {
     assert_eq!(result.events.len(), 2);
 }
 
+const SECRET: &str = "platform response with synthetic-secret";
+
+fn assert_fixed(error: PollFailed) {
+    assert_eq!(error.to_string(), "GitLab request failed");
+    assert_eq!(format!("{error:?}"), "PollFailed");
+}
+
 #[tokio::test(start_paused = true)]
-async fn failed_reads_report_one_fixed_error() {
-    let secret = "platform response with synthetic-secret";
-    let failures = [
-        raw(302, &[("location", "https://other.example.com")], secret),
-        raw(401, &[], secret),
-        raw(403, &[], secret),
-        raw(404, &[], secret),
-        raw(500, &[], secret),
-        raw(200, &[("date", &date(NOW))], secret),
-        raw(200, &[("date", &date(NOW))], r#"{"message":"not a list"}"#),
-        raw(200, &[("date", &date(NOW)), ("x-next-page", "next")], "[]"),
-        FakeResponse::Refused,
-        FakeResponse::Timeout,
-    ];
-    for failure in failures {
-        let (mut connection, _) = mock([failure]);
-        let called = Instant::now();
-        let request = IntegrationPluginPoll { cursor: Some(recent()) };
-        let Err(error) = connection.poll(request).await else { panic!("the read should fail") };
-        assert_eq!(error.to_string(), "GitLab request failed");
-        assert_eq!(format!("{error:?}"), "PollFailed");
-        assert!(called.elapsed() <= Duration::from_secs(15));
+async fn a_refused_request_fails_at_once_and_drops_the_round() {
+    for status in [301, 302, 400, 401, 403, 404, 410, 422] {
+        for baseline in [false, true] {
+            let location = [("location", "https://other.example.com")];
+            let (mut connection, requests) = mock([raw(status, &location, SECRET)]);
+            let cursor = (!baseline).then(recent);
+            let Err(error) = connection.poll(IntegrationPluginPoll { cursor }).await else {
+                panic!("{status} should fail")
+            };
+            assert_fixed(error);
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
     }
-    // 出错后下一次从头读。
-    let (mut connection, requests) = mock([empty(), raw(500, &[], ""), empty(), empty(), empty()]);
+    let (mut connection, requests) = mock([empty(), raw(401, &[], ""), empty(), empty(), empty()]);
     let cursor = recent();
     assert!(connection.poll(IntegrationPluginPoll { cursor: Some(cursor.clone()) }).await.is_err());
     assert!(poll(&mut connection, Some(&cursor)).await.cursor.is_some());
     assert!(paths(&requests)[2].contains("target_type=merge_request"));
+}
 
-    let (mut connection, _) = mock([raw(401, &[], secret)]);
-    assert!(connection.poll(IntegrationPluginPoll { cursor: None }).await.is_err());
+fn unreadable() -> Vec<fn() -> FakeResponse> {
+    vec![
+        || raw(408, &[], SECRET),
+        || raw(500, &[], SECRET),
+        || raw(503, &[], SECRET),
+        || raw(200, &[("date", &date(NOW))], SECRET),
+        || raw(200, &[("date", &date(NOW))], r#"{"message":"not a list"}"#),
+        || raw(200, &[("date", &date(NOW))], r#"[1,"two",{"target_iid":"x"}]"#),
+        || raw(200, &[("date", &date(NOW)), ("x-next-page", "next")], "[]"),
+        || more(json!([]), 1),
+        || FakeResponse::Refused,
+        || FakeResponse::Dropped,
+        || FakeResponse::Timeout,
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_response_is_retried_three_times() {
+    for failure in unreadable() {
+        let (mut connection, requests) = mock((0..4).map(|_| failure()));
+        let cursor = recent();
+        for (attempt, wait) in [2, 4, 8].into_iter().enumerate() {
+            let result = poll(&mut connection, Some(&cursor)).await;
+            assert!(result.events.is_empty() && result.cursor.is_none());
+            advance(Duration::from_millis(wait * 1000 - 1)).await;
+            assert!(poll(&mut connection, Some(&cursor)).await.cursor.is_none());
+            assert_eq!(requests.lock().unwrap().len(), attempt + 1);
+            advance(Duration::from_millis(1)).await;
+        }
+        let Err(error) = connection.poll(IntegrationPluginPoll { cursor: Some(cursor) }).await else {
+            panic!("the fourth failure should be reported")
+        };
+        assert_fixed(error);
+        assert_eq!(requests.lock().unwrap().len(), 4);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_baseline_is_retried_the_same_way() {
+    let (mut connection, requests) = mock([raw(502, &[], ""), FakeResponse::Refused, ok(json!({"id":12}))]);
+    assert!(poll(&mut connection, None).await.cursor.is_none());
+    advance(Duration::from_secs(2)).await;
+    assert!(poll(&mut connection, None).await.cursor.is_none());
+    advance(Duration::from_secs(4)).await;
+    assert!(poll(&mut connection, None).await.cursor.is_some());
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_usable_response_keeps_the_round_and_resets_the_count() {
+    let failed = || raw(500, &[], "");
+    let (mut connection, requests) = mock([
+        failed(),
+        failed(),
+        failed(),
+        ok(json!([mr("opened", 1, NOW - 10)])),
+        failed(),
+        failed(),
+        failed(),
+        empty(),
+        empty(),
+    ]);
+    let result = until_done(&mut connection, &recent()).await.unwrap();
+    assert_eq!(result.events.len(), 1);
+    let paths = paths(&requests);
+    assert_eq!(paths.iter().filter(|p| p.contains("target_type")).count(), 4, "{paths:?}");
+}
+
+/// 三个列表，两条要读详情的流水线。
+fn with_two_pipelines() -> Vec<FakeResponse> {
+    vec![ok(json!([mr("opened", 1, NOW - 10)])), empty(), ok(json!([listed(1, NOW - 10), listed(2, NOW - 10)]))]
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_detail_that_keeps_failing_is_skipped_only_when_gitlab_answers() {
+    let failed = || raw(500, &[], "");
+    let mut responses = with_two_pipelines();
+    responses.extend([failed(), failed(), failed(), failed()]);
+    responses.extend([raw(429, &[("retry-after", "5")], ""), ok(json!({"id":12})), detail("main", Some(NOW - 50))]);
+    let (mut connection, requests) = mock(responses);
+    let result = until_done(&mut connection, &recent()).await.unwrap();
+    let kept: Vec<_> = ids(&result).into_iter().map(|id| id.rsplit_once(':').unwrap().0.to_owned()).collect();
+    assert_eq!(kept, ["pipeline:2", "mr:1:opened"]);
+    assert_eq!(position(result.cursor.as_deref().unwrap()).1, NOW);
+    let paths = paths(&requests);
+    assert_eq!(&paths[3..], ["/pipelines/1", "/pipelines/1", "/pipelines/1", "/pipelines/1", "", "", "/pipelines/2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_detail_failure_while_gitlab_is_down_skips_nothing() {
+    let probes: [fn() -> FakeResponse; 4] =
+        [|| raw(500, &[], ""), || raw(401, &[], ""), || FakeResponse::Refused, || FakeResponse::Timeout];
+    for probe in probes {
+        let mut responses = with_two_pipelines();
+        responses.extend((0..4).map(|_| raw(503, &[], "")));
+        responses.push(probe());
+        let (mut connection, requests) = mock(responses);
+        let Err(error) = until_done(&mut connection, &recent()).await else { panic!("the round should fail") };
+        assert_fixed(error);
+        let paths = paths(&requests);
+        assert_eq!(paths.len(), 8);
+        assert_eq!(paths[7], "");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_or_hidden_detail_is_not_retried() {
+    let mut responses = with_two_pipelines();
+    responses.push(raw(401, &[], ""));
+    let (mut connection, _) = mock(responses);
+    assert!(connection.poll(IntegrationPluginPoll { cursor: Some(recent()) }).await.is_err());
+
+    let mut responses = with_two_pipelines();
+    responses.extend([raw(403, &[], ""), raw(404, &[], "")]);
+    let (mut connection, _) = mock(responses);
+    assert_eq!(poll(&mut connection, Some(&recent())).await.events.len(), 1);
 }
 
 #[tokio::test]
@@ -831,12 +1025,13 @@ async fn a_malformed_record_is_skipped_alone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_next_page_that_does_not_advance_is_a_failure() {
-    for (first, second) in [(1, None), (2, Some(2)), (2, Some(1)), (0, None)] {
-        let responses = std::iter::once(more(json!([]), first)).chain(second.map(|next| more(json!([]), next)));
-        let expected = 1 + usize::from(second.is_some());
+async fn a_next_page_that_does_not_advance_is_not_followed() {
+    for next in [2, 1] {
+        let responses = std::iter::once(more(json!([]), 2)).chain((0..4).map(|_| more(json!([]), next)));
         let (mut connection, requests) = mock(responses);
-        assert!(connection.poll(IntegrationPluginPoll { cursor: Some(recent()) }).await.is_err());
-        assert_eq!(requests.lock().unwrap().len(), expected, "{first} {second:?}");
+        assert!(until_done(&mut connection, &recent()).await.is_err());
+        let paths = paths(&requests);
+        assert_eq!(paths.len(), 5);
+        assert!(paths.iter().skip(1).all(|p| p.ends_with("&page=2")), "{paths:?}");
     }
 }
