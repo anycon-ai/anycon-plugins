@@ -3,11 +3,11 @@ resolver = "2"
 members = [".", "host-tests"]
 default-members = ["."]
 
-# anycon 仓库的 crate 固定在同一个提交，只在这里改。
+# anycon 仓库的 crate 固定在同一个版本标签，只在这里改。
 [workspace.dependencies]
-anycon-daemon = { git = "https://github.com/anycon-ai/anycon", rev = "0078d465b8649a731e5304decfc382d4a27a5daf" }
-anycon-protocol = { git = "https://github.com/anycon-ai/anycon", rev = "0078d465b8649a731e5304decfc382d4a27a5daf" }
-anycon-webhook-verify = { git = "https://github.com/anycon-ai/anycon", rev = "0078d465b8649a731e5304decfc382d4a27a5daf" }
+anycon-daemon = { git = "https://github.com/anycon-ai/anycon", tag = "v0.6.8" }
+anycon-protocol = { git = "https://github.com/anycon-ai/anycon", tag = "v0.6.8" }
+anycon-webhook-verify = { git = "https://github.com/anycon-ai/anycon", tag = "v0.6.8" }
 
 [package]
 name = "anycon-plugins"

@@ -14,7 +14,7 @@
 
 ## 构建和安装
 
-需要 Rust，以及从源码构建的、支持插件的 Anycon 节点（目前还没有版本包含插件功能）。
+需要 Rust，以及 0.6.8 或更新版本的 Anycon 节点。
 
 ```sh
 cargo build --release
