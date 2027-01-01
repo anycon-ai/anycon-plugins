@@ -14,7 +14,7 @@ A plugin connects one Anycon node to a chat or code hosting platform. It runs on
 
 ## Build and install
 
-You need Rust and an Anycon node built from source that supports plugins (no release includes them yet).
+You need Rust and an Anycon node running 0.6.8 or later.
 
 ```sh
 cargo build --release

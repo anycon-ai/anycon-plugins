@@ -11,7 +11,7 @@ The plugin is [`src/plugin.ts`](src/plugin.ts); the manifest is [`plugin.toml`](
 
 ## Build
 
-You need Node.js 22 or later (the tests need 22.18 or later). Plugin support currently requires an Anycon node built from source.
+You need Node.js 22 or later (the tests need 22.18 or later). The Anycon node must be 0.6.8 or later.
 
 ```sh
 npm ci
